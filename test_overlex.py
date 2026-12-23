@@ -94,6 +94,12 @@ class Tests(unittest.TestCase):
                     self.assertEqual(popup._colors[0].getRgb()[:3], bg)
                     popup.hide()
 
+    def test_legacy_windows_console(self):
+        for console in (None, io.TextIOWrapper(io.BytesIO(), encoding="cp1252")):
+            with patch("sys.stdout", console), patch.object(app, "_LOG", io.StringIO()) as log:
+                app._log("Перевод")
+                self.assertEqual(log.getvalue(), "Перевод\n")
+
     def test_release(self):
         url = f"https://github.com/{updates.REPO}/releases/download/v1.2.10/{updates.NAME}"
         asset = dict(name=updates.NAME, browser_download_url=url, size=3,

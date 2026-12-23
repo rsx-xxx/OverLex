@@ -37,7 +37,15 @@ def _writable_data_dir() -> Path:
 _data_dir = _writable_data_dir()
 _LOG = open(_data_dir / "overlex.log", "w", buffering=1, encoding="utf-8")
 def _log(*a):
-    s = " ".join(str(x) for x in a); print(s); _LOG.write(s+"\n")
+    message = " ".join(map(str, a))
+    for stream in (_LOG, sys.stdout):
+        if stream is None:
+            continue
+        try:
+            print(message, file=stream)
+        except (OSError, UnicodeError, ValueError):
+            # A closed pipe or legacy Windows code page must not abort rendering.
+            continue
 
 _log(f"[OverLex] start | {platform.system()} {platform.release()}")
 
