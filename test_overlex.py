@@ -49,10 +49,50 @@ class Tests(unittest.TestCase):
                 app._win_event_filter(msg, data)
             self.assertEqual(listener.suppress_event.call_count, 4)
             self.assertFalse(app._armed)
-            self.assertTrue(app._win_event_filter(0x020A, data))
+            pending = app._gen
+            self.assertFalse(app._win_event_filter(0x020A, data))
+            self.assertEqual(listener.suppress_event.call_count, 5)
+            self.assertEqual(app._gen, pending)
+            with patch.object(app, "_wheel_until", 0):
+                self.assertTrue(app._win_event_filter(0x020A, data))
+            self.assertNotEqual(app._gen, pending)
         for widget in (app.Overlay(), app.BlockOverlay()):
             widget.present(old, 0, 0, "stale")
             self.assertFalse(widget.isVisible())
+
+    def test_target(self):
+        rows = [([[0, 0], [40, 20]], "previous", 1),
+                ([[0, 22], [40, 42]], "current", 1)]
+        self.assertEqual(app._hit_word(rows, 12, 23), "current")
+        self.assertIsNone(app._hit_word(rows, 80, 90))
+
+    def test_freeze_on_press(self):
+        selector = app.RegionSelector()
+        with patch.object(ctypes, "windll", create=True), patch.object(mss, "MSS") as grab:
+            screen = grab.return_value.__enter__.return_value
+            screen.monitors = [{}, dict(left=0, top=0, width=800, height=600)]
+            screen.grab.return_value = Mock(size=(800, 600), bgra=bytes(800*600*4))
+            selector.freeze(app._gen, 100, 100)
+            self.assertTrue(selector.isVisible())
+            self.assertFalse(selector.windowFlags() & app.Qt.WindowTransparentForInput)
+            with patch("threading.Thread"):
+                selector.word(app._gen, 100, 100)
+            self.assertFalse(selector.isVisible())
+            self.assertIsNone(selector._frame)
+            screen.grab.assert_called_once()
+
+    def test_adaptive_colors(self):
+        for bg, fg in [((244, 232, 197), (0, 0, 0)), ((22, 30, 44), (255, 255, 255))]:
+            frame = Image.new("RGB", (120, 40), bg)
+            frame.paste(fg, (10, 12, 80, 17))
+            colors = app._sample_colors(frame)
+            self.assertEqual(colors[:2], (bg, fg))
+            with patch.object(app, "_exclude_from_capture"):
+                for popup in (app.Overlay(), app.BlockOverlay()):
+                    popup.present(app._gen, 100, 100, "Перевод", colors)
+                    qt.processEvents()
+                    self.assertEqual(popup._colors[0].getRgb()[:3], bg)
+                    popup.hide()
 
     def test_release(self):
         url = f"https://github.com/{updates.REPO}/releases/download/v1.2.10/{updates.NAME}"

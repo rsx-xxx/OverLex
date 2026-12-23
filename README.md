@@ -7,7 +7,11 @@ games, browsers, any application, no copy-paste needed.
 
 Hold Ctrl and press the middle mouse button. Drag to select text on a frozen
 image of the starting monitor. Release to translate or press Esc to cancel.
-The wheel is blocked during selection. The underlying game or video keeps
+The frozen view appears on button-down. OverLex blocks vertical and horizontal
+wheel input during selection and for 250 ms after release. Scrolling after
+that dismisses any translation and cancels pending results. Word lookup
+requires a hit within four screen pixels of a detected word. Both popups
+sample the local background and choose contrasting text. The underlying game or video keeps
 running. The snapshot stays in memory and OCR runs locally. Recognized text
 goes to Google Translate or MyMemory.
 
