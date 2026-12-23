@@ -1,7 +1,27 @@
-# OverLex
+# <img src="tools/assets/icon_master.png" width="44" align="center" alt=""> OverLex
 
 Instant on-screen EN→RU translation. Point at a word, or drag over a sentence — works over
 games, browsers, any application, no copy-paste needed.
+
+## Windows selection and updates
+
+Hold Ctrl and press the middle mouse button. Drag to select text on a frozen
+image of the starting monitor. Release to translate or press Esc to cancel.
+The wheel is blocked during selection. The underlying game or video keeps
+running. The snapshot stays in memory and OCR runs locally. Recognized text
+goes to Google Translate or MyMemory.
+
+Windows installers built from stable tags (for example `v0.1.5`) check GitHub
+30 seconds after launch and daily while running. Use **Check for updates…**
+in the tray for a manual check. Rolling builds only check manually and offer
+the newest stable version, which may predate the rolling build.
+
+Publish a higher `vMAJOR.MINOR.PATCH` tag through the existing release workflow
+to distribute a patch. After confirmation, OverLex downloads the full
+`OverLex-Setup.exe`, checks its size and SHA-256 against GitHub's release
+metadata, and opens Setup for an in-place upgrade. This trusts the GitHub
+repository and release pipeline. The digest does not authenticate the publisher.
+Existing installations without the updater need one manual upgrade.
 
 ## Download
 

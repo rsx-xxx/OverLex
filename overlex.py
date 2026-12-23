@@ -12,6 +12,7 @@ from pathlib import Path
 from collections import OrderedDict
 import urllib.request, urllib.parse, json as _json
 
+import updates
 import mss
 from PIL import Image, ImageEnhance
 from pynput import mouse as pmouse, keyboard as pkeyboard
@@ -207,17 +208,19 @@ _log("[OverLex] OCR ready")
 from PySide6.QtWidgets import (QApplication, QWidget, QGraphicsDropShadowEffect,
                              QSystemTrayIcon, QMenu, QLabel)
 from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QRect
-from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen, QBrush,
-                             QLinearGradient, QFontMetrics, QIcon, QPixmap,
+from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
+                             QFontMetrics, QIcon, QPixmap,
                              QAction)
 
 class _Bus(QObject):
-    show       = Signal(int, int, str)
+    show       = Signal(int, int, int, str)
     hide_now   = Signal()
-    show_block = Signal(int, int, str)
+    show_block = Signal(int, int, int, str)
     sel_start  = Signal(int, int)
     sel_move   = Signal(int, int)
-    sel_end    = Signal(int, int)
+    freeze = Signal(int, int, int)
+    word = Signal(int, int, int)
+    sel_end = Signal(int, int, int)
     sel_cancel = Signal()
 bus = _Bus()
 
@@ -249,8 +252,11 @@ def _tr_fallback(text):
     return out
 
 def _tr(text):
-    k = text.lower().strip()
-    if k in _cache: _cache.move_to_end(k); return _cache[k]
+    k = text.strip()
+    with _cache_lock:
+        if k in _cache:
+            _cache.move_to_end(k)
+            return _cache[k]
     result = text
     for name, fn in (("google", _tr_google), ("google-retry", _tr_google), ("fallback", _tr_fallback)):
         try:
@@ -259,8 +265,12 @@ def _tr(text):
         except Exception as e:
             _log(f"[tr] {name} failed: {e}")
             if name == "google": time.sleep(0.4)
-    _cache[k] = result
-    if len(_cache) > CACHE_MAX: _cache.popitem(last=False)
+    else:
+        return text
+    with _cache_lock:
+        _cache[k] = result
+        if len(_cache) > CACHE_MAX:
+            _cache.popitem(last=False)
     return result
 
 # == Input hooks ==============================================================
@@ -285,11 +295,14 @@ _ms_listener = None
 # leaving its stale result sitting on screen looking "stuck". Instead every gesture
 # always starts immediately, and a result only gets displayed if it's still the most
 # recent request by the time it completes - an outdated one is just discarded.
+_cache_lock = threading.Lock()
+_gen_lock = threading.Lock()
 _gen = 0
 def _next_gen():
     global _gen
-    _gen += 1
-    return _gen
+    with _gen_lock:
+        _gen += 1
+        return _gen
 
 # Defense in depth against re-capturing our own still-visible popup: if the
 # excluded-from-capture window handle ever fails to actually protect a popup
@@ -325,8 +338,10 @@ def _kp(k):
     global _ctrl, _alt, _armed, _dragging
     if k in _CTRL_KEYS: _ctrl = True
     elif k in _ALT_KEYS: _alt = True
-    elif k == pkeyboard.Key.esc and _armed:
-        _log("[input] Esc cancel region select")
+    elif k == pkeyboard.Key.esc:
+        _next_gen()
+        bus.hide_now.emit()
+        if _armed: _log("[input] Esc cancel region select")
         _armed = False; _dragging = False
         bus.sel_cancel.emit()
     elif _IS_MAC and k == pkeyboard.Key.space and _ctrl and _alt:
@@ -357,22 +372,30 @@ def _mc(x, y, b, pressed):
             _armed = False
             if _dragging:
                 _dragging = False
-                bus.sel_end.emit(int(x), int(y))
+                bus.sel_end.emit(_gen, int(x), int(y))
+            elif _IS_WIN:
+                bus.word.emit(_gen, *_press_xy)
             else:
                 _start_at(*_press_xy)
         return
     if not pressed: return
     trigger = ((_IS_MAC and b == pmouse.Button.left and _alt) or
-               (_IS_WIN and b == pmouse.Button.middle and _ctrl))
+               (_IS_WIN and b == pmouse.Button.middle and _middle_owned))
     if trigger:
         _log(f"[input] {'Option' if _IS_MAC else 'Ctrl'}+Click at {int(x)},{int(y)}, hiding any visible popup")
         # Clear whatever's currently on screen the instant a new gesture starts,
         # so a slow/failed new request can never look like "stuck on the old
         # answer" - the old one is gone immediately regardless of what happens next.
+        gen = _next_gen()
         bus.hide_now.emit()
+        if _IS_WIN:
+            bus.freeze.emit(gen, int(x), int(y))
         _armed = True; _drag_button = b; _press_xy = (x, y); _dragging = False
     elif (_IS_MAC and b != pmouse.Button.left) or (_IS_WIN and b != pmouse.Button.middle):
+        _next_gen()
         bus.hide_now.emit()
+
+_middle_owned = False
 
 def _win_event_filter(msg, data):
     # Swallow the Ctrl+MiddleClick gesture at the OS level so Windows' native
@@ -382,9 +405,25 @@ def _win_event_filter(msg, data):
     # suppress_event() raises immediately to abort this hook call, so on_click
     # would never fire for a suppressed event - it has to be driven by hand here,
     # from the raw MSLLHOOKSTRUCT coordinates, before calling it.
-    if _ctrl and msg in (WM_MBUTTONDOWN, WM_MBUTTONUP):
-        _mc_guard(data.pt.x, data.pt.y, pmouse.Button.middle, msg == WM_MBUTTONDOWN)
-        _ms_listener.suppress_event()
+    global _middle_owned
+    if msg == WM_MBUTTONDOWN and _tray_ref and _tray_ref.enabled:
+        import ctypes
+        if ctypes.windll.user32.GetAsyncKeyState(0x11) & 0x8000:
+            _middle_owned = True
+            _mc(data.pt.x, data.pt.y, pmouse.Button.middle, True)
+            _ms_listener.suppress_event()
+    elif _middle_owned:
+        if msg == WM_MBUTTONUP:
+            _middle_owned = False
+            _mc(data.pt.x, data.pt.y, pmouse.Button.middle, False)
+            _ms_listener.suppress_event()
+        elif _armed and msg in (0x020A, 0x020E):  # vertical/horizontal wheel
+            _ms_listener.suppress_event()
+        elif _armed and msg == 0x0200:
+            _mm(data.pt.x, data.pt.y)
+            return False
+    if msg in (WM_MBUTTONDOWN, WM_MBUTTONUP):
+        return False  # don't process the same gesture via on_click
     return True
 
 # == OCR helpers ==============================================================
@@ -436,13 +475,16 @@ def _group_text(rows):
 
 # == Pipeline =================================================================
 
-def _run(x, y, gen):
-    global _last_result_text
+def _run(x, y, gen, frame=None):
     try:
-        lft,top = max(0,x-CAPTURE_W//2), max(0,y-CAPTURE_H//2)
-        with mss.MSS() as sct:
-            raw = sct.grab({"left":lft,"top":top,"width":CAPTURE_W,"height":CAPTURE_H})
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        if gen != _gen: return
+        if frame is not None:
+            img, lft, top = frame
+        else:
+            lft,top = max(0,x-CAPTURE_W//2), max(0,y-CAPTURE_H//2)
+            with mss.MSS() as sct:
+                raw = sct.grab({"left":lft,"top":top,"width":CAPTURE_W,"height":CAPTURE_H})
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         img = img.resize((img.width*OCR_SCALE, img.height*OCR_SCALE), Image.LANCZOS)
         img = ImageEnhance.Contrast(img).enhance(2.0)
         img = ImageEnhance.Sharpness(img).enhance(1.5)
@@ -459,36 +501,30 @@ def _run(x, y, gen):
             if d < best_d: best_d = d; found = _word_at(text,bx,bw,rx)
 
         if gen != _gen: return  # superseded by a newer click while OCR was running
-        if best_d > 300 or not found: bus.hide_now.emit(); return
+        if best_d > 300 or not found: return
         clean = re.sub(r"[^\w'\-]","",found).strip()
-        if not clean or len(clean) < 2: bus.hide_now.emit(); return
+        if not clean or len(clean) < 2: return
         if _looks_like_self_capture(clean):
             _log(f"[run] {clean!r} matches last shown result - likely re-captured our own popup, dropping")
-            bus.hide_now.emit(); return
+            return
 
         result = _tr(clean)
         if gen != _gen: return  # superseded while translating
         _log(f"[run] {clean!r} -> {result!r}")
-        _last_result_text = result
-        bus.show.emit(x, y, result)
+        bus.show.emit(gen, x, y, result)
     except Exception as e:
         _log(f"[run] {e}"); import traceback; _log(traceback.format_exc())
-        if gen == _gen: bus.hide_now.emit()
 
-def _run_region(l, t, w, h, gen):
-    global _last_result_text
+
+def _run_region(l, t, w, h, gen, img=None):
     try:
         _log(f"[region] gen={gen} capture rect=({l},{t},{w},{h})")
-        # The selection overlay sits directly on top of this exact area and
-        # was just hide()-den - give the compositor a moment to actually stop
-        # showing it before we grab pixels. Windows also excludes that window
-        # from capture outright (see _exclude_from_capture); this is the
-        # backstop for macOS and any case where that doesn't apply. Runs in
-        # this background thread, so it costs no perceived UI latency.
-        time.sleep(0.08)
-        with mss.MSS() as sct:
-            raw = sct.grab({"left": l, "top": t, "width": w, "height": h})
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        if gen != _gen: return
+        if img is None:
+            time.sleep(0.08)
+            with mss.MSS() as sct:
+                raw = sct.grab({"left": l, "top": t, "width": w, "height": h})
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         if max(img.width, img.height) <= OCR_UPSCALE_MAX_SIDE:
             img = img.resize((img.width*OCR_SCALE, img.height*OCR_SCALE), Image.LANCZOS)
             img = ImageEnhance.Contrast(img).enhance(2.0)
@@ -500,23 +536,22 @@ def _run_region(l, t, w, h, gen):
         if gen != _gen:
             _log(f"[region] gen={gen} superseded by gen={_gen} after OCR"); return
         if not text.strip():
-            bus.hide_now.emit(); return
+            return
 
         flat = re.sub(r"\s*\n\s*", " ", text).strip()
         if _looks_like_self_capture(flat):
             _log(f"[region] gen={gen} {flat!r} matches last shown result - "
                  f"likely re-captured our own popup, dropping")
-            bus.hide_now.emit(); return
+            return
 
         result = _tr(flat)
         if gen != _gen:
             _log(f"[region] gen={gen} superseded by gen={_gen} after translate"); return
         _log(f"[region] gen={gen} {flat!r} -> {result!r}")
-        _last_result_text = result
-        bus.show_block.emit(l + w//2, t + h, result)
+        bus.show_block.emit(gen, l + w//2, t + h, result)
     except Exception as e:
         _log(f"[region] gen={gen} {e}"); import traceback; _log(traceback.format_exc())
-        if gen == _gen: bus.hide_now.emit()
+
 
 # == Focus ====================================================================
 
@@ -551,45 +586,24 @@ def _mac_accessibility_trusted():
 # == Icon =====================================================================
 
 def _make_icon(size=64):
-    # icon_master.png (used for the installed .ico/.icns) is a soft translucent
-    # glass design meant for a large app icon - at systray size it's nearly
-    # invisible against either a light or dark taskbar, so the tray gets its
-    # own bold, opaque rendering instead.
     from tools.gen_icon import render_tray as _render_icon
-    img = _render_icon(size).convert("RGBA")
-    buf = io.BytesIO(); img.save(buf, "PNG")
-    px = QPixmap(); px.loadFromData(buf.getvalue())
-    return QIcon(px)
+    icon = QIcon()
+    for pixels in (16, 20, 24, 32, 48, size):
+        buf = io.BytesIO()
+        _render_icon(pixels).save(buf, "PNG")
+        px = QPixmap()
+        px.loadFromData(buf.getvalue())
+        icon.addPixmap(px)
+    return icon
+
 
 # == Overlay ==================================================================
 
 OW=320; PAD_H=24; PAD_V=14; ABAR=3; R=12
 BW=440; MAX_BH=360  # block (sentence-mode) overlay: wider, taller, word-wrapped
-C_BG  = QColor(8,10,20,165)
-# UI accent gradient (word popup bar, region-select frame glow): OKLCH keeps
-# lightness/chroma constant while sweeping hue, so the gradient stays equally
-# vivid start to end instead of dipping through a muddier midpoint the way a
-# plain RGB lerp between a blue and a violet would. Picked independently from
-# the app icon (tools/gen_icon.py) - that's a deliberately soft/pastel glass
-# asset, not meant to double as a high-contrast UI accent.
-def _oklch_to_srgb(L, C, h_deg):
-    import math
-    h = math.radians(h_deg)
-    a, b = C*math.cos(h), C*math.sin(h)
-    l_ = L + 0.3963377774*a + 0.2158037573*b
-    m_ = L - 0.1055613458*a - 0.0638541728*b
-    s_ = L - 0.0894841775*a - 1.2914855480*b
-    l, m, s = l_**3, m_**3, s_**3
-    r_lin =  4.0767416621*l - 3.3077115913*m + 0.2309699292*s
-    g_lin = -1.2684380046*l + 2.6097574011*m - 0.3413193965*s
-    b_lin = -0.0041960863*l - 0.7034186147*m + 1.7076147010*s
-    def enc(c):
-        c = max(0.0, min(1.0, c))
-        return 12.92*c if c <= 0.0031308 else 1.055*(c**(1/2.4)) - 0.055
-    return tuple(round(enc(c)*255) for c in (r_lin,g_lin,b_lin))
-C_AT = QColor(*_oklch_to_srgb(0.70, 0.155, 258))  # vivid blue
-C_AB = QColor(*_oklch_to_srgb(0.70, 0.155, 296))  # vivid violet
-C_TR  = QColor(230,240,255,255)
+C_BG = QColor(17, 37, 39, 245)
+C_ACCENT = QColor("#77F2C1")
+C_TR = QColor("#F6FCFA")
 
 def _paint_card(painter, w, h):
     painter.setRenderHint(QPainter.Antialiasing)
@@ -597,8 +611,7 @@ def _paint_card(painter, w, h):
     clip=QPainterPath(); clip.addRoundedRect(0,0,w,h,R,R)
     painter.setClipPath(clip); painter.fillRect(0,0,w,h,C_BG)
     bar=QPainterPath(); bar.addRoundedRect(0,0,ABAR,h,1,1)
-    g=QLinearGradient(0,0,0,h); g.setColorAt(0,C_AT); g.setColorAt(1,C_AB)
-    painter.fillPath(bar,g)
+    painter.fillPath(bar, C_ACCENT)
     painter.setClipping(False)
 
 def _place_near(widget, sx, sy):
@@ -620,7 +633,7 @@ def _phys_to_logical(px, py):
     for scr in QApplication.screens():
         dpr = scr.devicePixelRatio()
         g = scr.geometry()
-        left, top = g.left()*dpr, g.top()*dpr
+        left, top = g.left(), g.top()
         right, bottom = left+g.width()*dpr, top+g.height()*dpr
         if left <= px < right and top <= py < bottom:
             return g.left()+(px-left)/dpr, g.top()+(py-top)/dpr
@@ -633,6 +646,8 @@ class Overlay(QWidget):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|
                             Qt.Tool|Qt.NoDropShadowWindowHint)
+        if _IS_WIN:
+            self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.mousePressEvent = lambda _: self.hide()
         sh = QGraphicsDropShadowEffect(self)
@@ -643,15 +658,18 @@ class Overlay(QWidget):
         self._text = ""; self._font = QFont("Segoe UI",20,QFont.Bold)
         self._excluded = False
 
-    def present(self, sx, sy, word):
+    def present(self, gen, sx, sy, word):
+        global _last_result_text
+        if gen != _gen: return
+        _last_result_text = word
         _log(f"[overlay] present() applying word={word!r}")
         sx, sy = _phys_to_logical(sx, sy)
         self._text = word
         fname = "Segoe UI" if _IS_WIN else "SF Pro Display"
         max_tw = OW-PAD_H*2-ABAR-6
-        for sz in range(26,10,-1):
-            f = QFont(fname, sz, QFont.Bold)
-            if QFontMetrics(f).horizontalAdvance(word) <= max_tw:
+        for sz in range(23,10,-1):
+            f = QFont(fname, sz, QFont.DemiBold)
+            if sz == 11 or QFontMetrics(f).horizontalAdvance(word) <= max_tw:
                 self._font = f; break
         fm = QFontMetrics(self._font)
         w = min(fm.horizontalAdvance(word)+PAD_H*2+ABAR+6, OW)
@@ -668,8 +686,9 @@ class Overlay(QWidget):
         # would silently drop the affinity set on the earlier, throwaway one.
         if not self._excluded:
             _exclude_from_capture(self); self._excluded = True
-        try: _grab_focus(int(self.winId()))
-        except: pass
+        if _IS_MAC:
+            try: _grab_focus(int(self.winId()))
+            except Exception as exc: _log(f"[focus] {exc}")
         self.update(); self._timer.start(HIDE_MS)
 
     def _place(self, sx, sy):
@@ -690,6 +709,8 @@ class BlockOverlay(QWidget):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|
                             Qt.Tool|Qt.NoDropShadowWindowHint)
+        if _IS_WIN:
+            self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.mousePressEvent = lambda _: self.hide()
         sh = QGraphicsDropShadowEffect(self)
@@ -699,13 +720,17 @@ class BlockOverlay(QWidget):
         self._timer.timeout.connect(self.hide)
         fname = "Segoe UI" if _IS_WIN else "SF Pro Display"
         self._label = QLabel(self)
+        self._label.setTextFormat(Qt.PlainText)
         self._label.setWordWrap(True)
-        self._label.setFont(QFont(fname, 15, QFont.Bold))
-        self._label.setStyleSheet("color: rgb(230,240,255); background: transparent;")
+        self._label.setFont(QFont(fname, 15, QFont.Medium))
+        self._label.setStyleSheet("color: #F6FCFA; background: transparent;")
         self._label.setAlignment(Qt.AlignLeft|Qt.AlignTop)
         self._excluded = False
 
-    def present(self, sx, sy, text):
+    def present(self, gen, sx, sy, text):
+        global _last_result_text
+        if gen != _gen: return
+        _last_result_text = text
         _log(f"[block] present() applying text={text!r}")
         sx, sy = _phys_to_logical(sx, sy)
         maxw = BW-PAD_H*2-ABAR-6
@@ -727,8 +752,9 @@ class BlockOverlay(QWidget):
         # once at construction time.
         if not self._excluded:
             _exclude_from_capture(self); self._excluded = True
-        try: _grab_focus(int(self.winId()))
-        except: pass
+        if _IS_MAC:
+            try: _grab_focus(int(self.winId()))
+            except Exception as exc: _log(f"[focus] {exc}")
         self.update(); self._timer.start(HIDE_MS)
 
     def paintEvent(self,_):
@@ -762,15 +788,58 @@ class RegionSelector(QWidget):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|
                             Qt.Tool|Qt.WindowTransparentForInput|Qt.NoDropShadowWindowHint)
+        if _IS_WIN:
+            self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self._raw_a = (0,0); self._raw_b = (0,0); self._geo = None
         self._excluded = False
 
+    _frame = None
+
+    def cancel(self):
+        self.hide()
+        self._frame = None
+        self._background = QPixmap()
+
+    def freeze(self, gen, x, y):
+        self.cancel()
+        if gen != _gen: return
+        try:
+            import ctypes
+            ctypes.windll.dwmapi.DwmFlush()
+            with mss.MSS() as grabber:
+                monitor = next(m for m in grabber.monitors[1:]
+                               if m["left"] <= x < m["left"] + m["width"]
+                               and m["top"] <= y < m["top"] + m["height"])
+                raw = grabber.grab(monitor)
+                self._origin = monitor["left"], monitor["top"]
+                self._frame = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        except Exception as exc:
+            _log(f"[freeze] {exc}")
+
+    def crop(self, l, t, w, h):
+        ox, oy = self._origin
+        frame, self._frame = self._frame, None
+        return frame.crop((l-ox, t-oy, l-ox+w, t-oy+h))
+
+    def word(self, gen, x, y):
+        if gen != _gen or self._frame is None: return
+        l, t = x-CAPTURE_W//2, y-CAPTURE_H//2
+        img = self.crop(l, t, CAPTURE_W, CAPTURE_H)
+        threading.Thread(target=_run, args=(x, y, gen, (img, l, t)), daemon=True).start()
+
     def begin(self, x, y):
+        if _IS_WIN and self._frame is None: return
         self._raw_a = self._raw_b = (x, y)
         lx, ly = _phys_to_logical(x, y)
         scr = QApplication.screenAt(QPoint(int(lx),int(ly))) or QApplication.primaryScreen()
         self._geo = scr.geometry()
+        if _IS_WIN:
+            from PySide6.QtGui import QImage
+            width, height = self._frame.size
+            rgb = self._frame.tobytes()
+            image = QImage(rgb, width, height, width * 3, QImage.Format_RGB888)
+            self._background = QPixmap.fromImage(image)
         self.setGeometry(self._geo)
         self.show(); self.raise_(); self.update()
         if not self._excluded:
@@ -780,6 +849,7 @@ class RegionSelector(QWidget):
         # Repaint only the changed strip, not the whole (often 4K) virtual screen -
         # keeps the drag feeling instant instead of redoing full-screen alpha compositing
         # on every mouse-move event.
+        if self._geo is None: return
         dirty = self._local_rect().adjusted(-12,-12,12,12)
         self._raw_b = (x, y)
         dirty = dirty.united(self._local_rect().adjusted(-12,-12,12,12))
@@ -800,36 +870,51 @@ class RegionSelector(QWidget):
     def paintEvent(self,_):
         if self._geo is None: return
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        if _IS_WIN:
+            p.drawPixmap(self.rect(), self._background)
         p.fillRect(self.rect(), QColor(6,8,16,90))
         r = self._local_rect()
         if r.width() < 1 or r.height() < 1: return
         rr = R+3
         clear = QPainterPath(); clear.addRoundedRect(r, rr, rr)
-        p.setCompositionMode(QPainter.CompositionMode_Clear)
-        p.fillPath(clear, Qt.transparent)
-        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.save()
+        if _IS_WIN:
+            p.setClipPath(clear)
+            p.drawPixmap(self.rect(), self._background)
+        else:
+            p.setCompositionMode(QPainter.CompositionMode_Clear)
+            p.fillPath(clear, Qt.transparent)
+        p.restore()
 
-        # soft neon glow behind the crisp edge - a few widening, fading strokes
-        for width, alpha in ((10,16),(6,28),(3,50)):
-            glow = QColor(C_AT); glow.setAlpha(alpha)
-            p.setPen(QPen(glow, width)); p.drawPath(clear)
+        p.setPen(QPen(QColor("#112527"), 4))
+        p.drawPath(clear)
+        p.setPen(QPen(C_ACCENT, 2))
+        p.drawPath(clear)
 
-        grad = QLinearGradient(r.topLeft(), r.bottomRight())
-        grad.setColorAt(0, C_AT); grad.setColorAt(1, C_AB)
-        p.setPen(QPen(QBrush(grad), 2)); p.drawPath(clear)
-
-    def finish(self, x, y):
+    def finish(self, gen, x, y):
         # A bound QObject method (unlike a plain function) gets its Qt signal
         # connection auto-queued onto this widget's own thread - without that,
         # hide()/paint state here would be touched from the pynput listener
         # thread and the dimmed frame could get stuck on screen forever.
+        self.hide()
+        self._background = QPixmap()
+        if gen != _gen or (_IS_WIN and self._frame is None):
+            self.cancel()
+            return
         self.move_to(x, y)
         l, t, w, h = self.capture_rect()
-        self.hide()
         if w < 8 or h < 8:
+            self.cancel()
             return
-        gen = _next_gen()
-        threading.Thread(target=_run_region, args=(l, t, w, h, gen), daemon=True).start()
+        img = None
+        if _IS_WIN:
+            ox, oy = self._origin
+            right = min(l+w, ox+self._frame.width)
+            bottom = min(t+h, oy+self._frame.height)
+            l, t = max(l, ox), max(t, oy)
+            w, h = right-l, bottom-t
+            img = self.crop(l, t, w, h)
+        threading.Thread(target=_run_region, args=(l, t, w, h, gen, img), daemon=True).start()
 
 # == Autostart ================================================================
 
@@ -898,13 +983,72 @@ class Tray(QSystemTrayIcon):
         self._a_auto.triggered.connect(lambda c: _autostart_set(c))
         self._menu.addAction(self._a_auto); self._menu.addSeparator()
 
+        if _IS_WIN and getattr(sys, "frozen", False):
+            self._setup_updates()
         self._a_quit = QAction("Quit")
         self._a_quit.triggered.connect(self._do_quit)
         self._menu.addAction(self._a_quit)
 
         self.setContextMenu(self._menu); self.show()
 
+    updated = Signal(str, object, bool)
+
+    def _setup_updates(self):
+        self._version = Path(__file__).with_name("channel.txt").read_text().strip()
+        self._check = self._menu.addAction("Check for updates…")
+        self._check.triggered.connect(lambda: self._update(True))
+        self.updated.connect(self._update_done)
+        if updates.version(self._version):
+            self._daily = QTimer(self)
+            self._daily.timeout.connect(lambda: self._update(False))
+            self._daily.start(86400000)
+            QTimer.singleShot(30000, lambda: self._update(False))
+
+    def _update(self, manual, offer=None):
+        if not self._check.isEnabled():
+            return
+        self._check.setEnabled(False)
+        current = self._version
+
+        def work():
+            try:
+                if offer:
+                    self.updated.emit("ready", updates.download(offer), True)
+                else:
+                    self.updated.emit("offer", updates.check(current), manual)
+            except Exception as exc:
+                self.updated.emit("error", str(exc), manual)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_done(self, state, value, manual):
+        self._check.setEnabled(True)
+        if state == "error":
+            _log(f"[updates] {value}")
+            if manual:
+                self.showMessage("Update failed", value)
+        elif state == "ready":
+            try:
+                os.startfile(str(value))
+            except OSError as exc:
+                self.showMessage("Could not launch installer", str(exc))
+        elif value:
+            from PySide6.QtWidgets import QMessageBox
+            self._check.setEnabled(False)
+            reply = QMessageBox.question(
+                None, "OverLex update",
+                f"Download and run the unsigned {value[0]} installer from GitHub? "
+                "Setup may close OverLex and will request administrator access.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            self._check.setEnabled(True)
+            if reply == QMessageBox.Yes:
+                self._update(True, value)
+        elif manual:
+            self.showMessage("OverLex", "No newer stable release found.")
+
     def _toggle(self, on):
+        if not on:
+            _kp(pkeyboard.Key.esc)
         self._enabled = on
         self._a_on.setText("Active" if on else "Paused")
 
@@ -939,7 +1083,9 @@ def main():
     bus.sel_start.connect(sel.begin)
     bus.sel_move.connect(sel.move_to)
     bus.sel_end.connect(sel.finish)
-    bus.sel_cancel.connect(sel.hide)
+    bus.sel_cancel.connect(sel.cancel)
+    bus.freeze.connect(sel.freeze)
+    bus.word.connect(sel.word)
     kb = pkeyboard.Listener(on_press=_kp, on_release=_kr)
     _mouse_kwargs = {"win32_event_filter": _win_event_filter} if _IS_WIN else {}
     ms = pmouse.Listener(on_move=_mm, on_click=_mc_guard, **_mouse_kwargs)

@@ -1,74 +1,37 @@
-#!/usr/bin/env python3
-"""Renders the OverLex app icon to a PNG, for build-time packaging into a
-Windows .ico / macOS .icns, and for the runtime tray icon.
-
-Loads the real designed icon (tools/assets/icon_master.png, cropped from the
-project's icon.jpg) and resizes it to whatever size is requested, rather than
-procedurally drawing one - a real asset beats another generated attempt.
-
-Usage: python tools/gen_icon.py <out.png> [size]
-"""
-import math
-import sys
+"""OverLex mark on a 64-unit grid. No fonts or external artwork required."""
 from pathlib import Path
+import sys
 
 from PIL import Image, ImageDraw
 
-_MASTER_PATH = Path(__file__).parent / "assets" / "icon_master.png"
+INK = "#112527"
+MINT = "#77F2C1"
 
 
-def render(size: int) -> Image.Image:
-    img = Image.open(_MASTER_PATH).convert("RGBA")
-    if img.size != (size, size):
-        img = img.resize((size, size), Image.LANCZOS)
-    return img
+def render(size: int, *, tray: bool = False) -> Image.Image:
+    scale = max(8, (size * 2 + 63) // 64)
+    image = Image.new("RGBA", (64 * scale,) * 2)
+    draw = ImageDraw.Draw(image)
 
+    def points(*coords):
+        return tuple(v * scale for v in coords)
 
-def _oklch_to_srgb(L, C, h_deg):
-    h = math.radians(h_deg)
-    a, b = C * math.cos(h), C * math.sin(h)
-    l_ = L + 0.3963377774 * a + 0.2158037573 * b
-    m_ = L - 0.1055613458 * a - 0.0638541728 * b
-    s_ = L - 0.0894841775 * a - 1.2914855480 * b
-    l, m, s = l_**3, m_**3, s_**3
-    r_lin = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
-    g_lin = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
-    b_lin = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    def box(bounds, radius, color):
+        draw.rounded_rectangle(points(*bounds), radius * scale, fill=color)
 
-    def enc(c):
-        c = max(0.0, min(1.0, c))
-        return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
-
-    return tuple(round(enc(c) * 255) for c in (r_lin, g_lin, b_lin))
+    # The counter of the speech bubble doubles as the L in OverLex.
+    box((1, 1, 63, 63), 15, INK)
+    pad = 8 if tray else 11
+    box((pad, pad, 64-pad, 61-pad), 14, MINT)
+    draw.polygon(points(17, 43, 17, 59 if tray else 56, 35, 43), fill=MINT)
+    stem = 9 if tray else 7
+    box((22, 19, 22+stem, 41), 2, INK)
+    box((22, 41-stem, 42, 41), 2, INK)
+    return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def render_tray(size: int) -> Image.Image:
-    """Bold, fully-opaque rendering for the small systray icon.
-
-    icon_master.png is a soft translucent-glass design sized for a large app
-    icon - at 16-24px its low contrast makes it nearly disappear against either
-    a light or dark taskbar. The tray uses this solid rendering instead: same
-    two-square motif, opaque OKLCH-picked colors and a dark outline so it reads
-    against any taskbar background.
-    """
-    ss = 4  # supersample, then downsize, for clean edges at tiny final sizes
-    s = size * ss
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    back_fill = _oklch_to_srgb(0.60, 0.17, 296) + (255,)   # vivid violet
-    front_fill = _oklch_to_srgb(0.74, 0.15, 175) + (255,)  # vivid teal
-    outline = (12, 12, 20, 235)
-
-    r = int(s * 0.22)
-    ow = max(2, int(s * 0.05))
-    back = (int(s * 0.06), int(s * 0.06), int(s * 0.72), int(s * 0.72))
-    front = (int(s * 0.30), int(s * 0.30), int(s * 0.94), int(s * 0.94))
-
-    draw.rounded_rectangle(back, radius=r, fill=back_fill, outline=outline, width=ow)
-    draw.rounded_rectangle(front, radius=r, fill=front_fill, outline=outline, width=ow)
-
-    return img.resize((size, size), Image.LANCZOS)
+    return render(size, tray=True)
 
 
 if __name__ == "__main__":

@@ -73,13 +73,12 @@ if __name__ == "__main__":
     render(256).save(icon_ico, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
 
     version = os.environ.get("OVERLEX_VERSION", "0.0.0.0").lstrip("vV")
+    channel = build_dir / "channel.txt"
+    channel.write_text(os.environ.get("OVERLEX_VERSION", "dev"))
     version_file = build_dir / "version_info.txt"
     _write_version_file(version_file, version)
 
-    flags = ["--icon", str(icon_ico), "--version-file", str(version_file),
-              # tools/gen_icon.py loads this at runtime for the tray icon - PyInstaller
-              # only bundles Python modules automatically, not arbitrary data files.
-              "--add-data", f"{ROOT / 'tools' / 'assets' / 'icon_master.png'};tools/assets"]
+    flags = ["--add-data", f"{channel};.", "--icon", str(icon_ico), "--version-file", str(version_file)]
     for p in COLLECT: flags += ["--collect-all", p]
     for h in HIDDEN: flags += ["--hidden-import", h]
     for e in EXCLUDE: flags += ["--exclude-module", e]
