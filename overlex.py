@@ -342,16 +342,20 @@ def _current_xy():
     except Exception:
         return _last_xy
 
+def _cancel_selection():
+    global _armed, _dragging
+    _armed = _dragging = False
+    _next_gen()
+    bus.hide_now.emit()
+    bus.sel_cancel.emit()
+
+
 def _kp(k):
-    global _ctrl, _alt, _armed, _dragging
+    global _ctrl, _alt
     if k in _CTRL_KEYS: _ctrl = True
     elif k in _ALT_KEYS: _alt = True
     elif k == pkeyboard.Key.esc:
-        _next_gen()
-        bus.hide_now.emit()
-        if _armed: _log("[input] Esc cancel region select")
-        _armed = False; _dragging = False
-        bus.sel_cancel.emit()
+        _cancel_selection()
     elif _IS_MAC and k == pkeyboard.Key.space and _ctrl and _alt:
         _log("[input] Ctrl+Option+Space")
         _start_at(*_current_xy())
@@ -369,8 +373,7 @@ def _mm(x, y):
         dx, dy = x-_press_xy[0], y-_press_xy[1]
         if dx*dx + dy*dy >= DRAG_PX*DRAG_PX:
             _dragging = True
-            if not _IS_WIN:
-                bus.sel_start.emit(int(_press_xy[0]), int(_press_xy[1]))
+            bus.sel_start.emit(int(_press_xy[0]), int(_press_xy[1]))
     if _dragging:
         bus.sel_move.emit(int(x), int(y))
 
@@ -703,6 +706,7 @@ class Overlay(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|
                             Qt.Tool|Qt.NoDropShadowWindowHint)
         if _IS_WIN:
+            self.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
             self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.mousePressEvent = lambda _: self.hide()
@@ -737,7 +741,8 @@ class Overlay(QWidget):
         # show()/raise() - forces the new text to be painted before the
         # window is made visible again, so a stale frame can't flash.
         self.repaint()
-        self.show(); self.raise_()
+        self.show()
+        if _IS_MAC: self.raise_()
         # Applied post-show, on the same, now-final native window handle a
         # RegionSelector protects itself with - applying it pre-show risks
         # Qt swapping in a different underlying HWND on first show(), which
@@ -768,6 +773,7 @@ class BlockOverlay(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|
                             Qt.Tool|Qt.NoDropShadowWindowHint)
         if _IS_WIN:
+            self.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
             self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.mousePressEvent = lambda _: self.hide()
@@ -808,7 +814,8 @@ class BlockOverlay(QWidget):
         # its repaint scheduled but not yet processed, and the compositor can
         # briefly present the OLD frame's pixels on the first shown frame.
         self._label.repaint(); self.repaint()
-        self.show(); self.raise_()
+        self.show()
+        if _IS_MAC: self.raise_()
         # See Overlay.present() for why this is applied post-show rather than
         # once at construction time.
         if not self._excluded:
@@ -849,12 +856,14 @@ class RegionSelector(QWidget):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|
                             Qt.Tool|Qt.NoDropShadowWindowHint|Qt.WindowDoesNotAcceptFocus)
-        if not _IS_WIN:
-            self.setWindowFlag(Qt.WindowTransparentForInput)
+        self.setWindowFlag(Qt.WindowTransparentForInput)
         self._watchdog = QTimer(self)
-        self._watchdog.setInterval(100)
-        self._watchdog.timeout.connect(self._check_button)
+        self._watchdog.setSingleShot(True)
+        self._watchdog.setInterval(90000)
+        self._watchdog.timeout.connect(self._expire)
+        self._frame_gen = None
         if _IS_WIN:
+            self.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
             self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self._raw_a = (0,0); self._raw_b = (0,0); self._geo = None
@@ -862,22 +871,20 @@ class RegionSelector(QWidget):
 
     _frame = None
 
-    def _check_button(self):
-        # Recover even if Windows drops the hook or the mouse disconnects.
-        import ctypes
-        if not ctypes.windll.user32.GetAsyncKeyState(0x04) & 0x8000:
-            if _armed:
-                _kp(pkeyboard.Key.esc)
-                self.cancel()
-            self._watchdog.stop()
-
-    def wheelEvent(self, event):
-        event.accept()
+    def _expire(self):
+        # The hook suppresses button-down. Polling OS button state can therefore
+        # report "up" during a valid drag. Only recover after prolonged inactivity.
+        global _middle_owned
+        if self._frame_gen == _gen and _armed:
+            _middle_owned = False
+            _cancel_selection()
+            self.cancel()
 
     def cancel(self):
         self._watchdog.stop()
         self.hide()
         self._frame = None
+        self._frame_gen = None
         self._background = QPixmap()
 
     def freeze(self, gen, x, y):
@@ -894,8 +901,10 @@ class RegionSelector(QWidget):
                 self._origin = monitor["left"], monitor["top"]
                 self._frame = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
             if gen == _gen:
-                self.begin(x, y)
+                self._frame_gen = gen
                 self._watchdog.start()
+            else:
+                self.cancel()
         except Exception as exc:
             self.cancel()
             _log(f"[freeze] {exc}")
@@ -906,7 +915,7 @@ class RegionSelector(QWidget):
         return frame.crop((l-ox, t-oy, l-ox+w, t-oy+h))
 
     def word(self, gen, x, y):
-        if gen != _gen or self._frame is None:
+        if gen != _gen or self._frame_gen != gen or self._frame is None:
             self.cancel()
             return
         self._watchdog.stop()
@@ -917,7 +926,7 @@ class RegionSelector(QWidget):
         threading.Thread(target=_run, args=(x, y, gen, (img, l, t)), daemon=True).start()
 
     def begin(self, x, y):
-        if _IS_WIN and self._frame is None: return
+        if _IS_WIN and (self._frame is None or self._frame_gen != _gen): return
         self._raw_a = self._raw_b = (x, y)
         lx, ly = _phys_to_logical(x, y)
         scr = QApplication.screenAt(QPoint(int(lx),int(ly))) or QApplication.primaryScreen()
@@ -929,7 +938,8 @@ class RegionSelector(QWidget):
             image = QImage(rgb, width, height, width * 3, QImage.Format_RGB888)
             self._background = QPixmap.fromImage(image)
         self.setGeometry(self._geo)
-        self.show(); self.raise_(); self.update()
+        self.show()
+        self.update()
         if not self._excluded:
             _exclude_from_capture(self); self._excluded = True
 
@@ -938,6 +948,8 @@ class RegionSelector(QWidget):
         # keeps the drag feeling instant instead of redoing full-screen alpha compositing
         # on every mouse-move event.
         if self._geo is None: return
+        if _IS_WIN and self._frame is not None:
+            self._watchdog.start()
         dirty = self._local_rect().adjusted(-12,-12,12,12)
         self._raw_b = (x, y)
         dirty = dirty.united(self._local_rect().adjusted(-12,-12,12,12))
@@ -988,7 +1000,7 @@ class RegionSelector(QWidget):
         self._watchdog.stop()
         self.hide()
         self._background = QPixmap()
-        if gen != _gen or (_IS_WIN and self._frame is None):
+        if gen != _gen or (_IS_WIN and (self._frame is None or self._frame_gen != gen)):
             self.cancel()
             return
         self.move_to(x, y)
@@ -1081,6 +1093,9 @@ class Tray(QSystemTrayIcon):
 
         self.setContextMenu(self._menu); self.show()
 
+    def notify(self, title, message, duration=10000):
+        self.showMessage(title, message, self.icon(), duration)
+
     updated = Signal(str, object, bool)
 
     def _setup_updates(self):
@@ -1116,12 +1131,12 @@ class Tray(QSystemTrayIcon):
         if state == "error":
             _log(f"[updates] {value}")
             if manual:
-                self.showMessage("Update failed", value)
+                self.notify("Update failed", value)
         elif state == "ready":
             try:
                 os.startfile(str(value))
             except OSError as exc:
-                self.showMessage("Could not launch installer", str(exc))
+                self.notify("Could not launch installer", str(exc))
         elif value:
             from PySide6.QtWidgets import QMessageBox
             self._check.setEnabled(False)
@@ -1134,11 +1149,11 @@ class Tray(QSystemTrayIcon):
             if reply == QMessageBox.Yes:
                 self._update(True, value)
         elif manual:
-            self.showMessage("OverLex", "No newer stable release found.")
+            self.notify("OverLex", "No newer stable release found.")
 
     def _toggle(self, on):
         if not on:
-            _kp(pkeyboard.Key.esc)
+            _cancel_selection()
         self._enabled = on
         self._a_on.setText("Active" if on else "Paused")
 
@@ -1167,7 +1182,8 @@ def main():
         if not instance.tryLock(0):
             _log(f"[startup] instance lock unavailable: {instance.error()}")
             return
-    _tray_ref = Tray(_make_icon(), app)
+    app.setWindowIcon(_make_icon())
+    _tray_ref = Tray(app.windowIcon(), app)
     # Overlay/BlockOverlay now self-exclude from screen capture the first time
     # they're shown (see their present() methods) - these popups sit on top of
     # the exact screen area a later capture may target (e.g. re-selecting the
@@ -1207,8 +1223,7 @@ def main():
         hint = ("Option+Click a word to translate it.\nHold and drag instead to translate a whole sentence."
                 if _IS_MAC else
                 "Ctrl+Middle Click a word to translate it.\nHold and drag instead to translate a whole sentence.")
-        _tray_ref.showMessage("OverLex is running", hint,
-                              QSystemTrayIcon.Information, 4000)
+        _tray_ref.notify("OverLex is running", hint, 4000)
     sys.exit(app.exec())
 
 if __name__ == "__main__":

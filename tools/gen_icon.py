@@ -20,13 +20,20 @@ def render(size: int, *, tray: bool = False) -> Image.Image:
         draw.rounded_rectangle(points(*bounds), radius * scale, fill=color)
 
     # The counter of the speech bubble doubles as the L in OverLex.
-    box((1, 1, 63, 63), 15, INK)
-    pad = 8 if tray else 11
-    box((pad, pad, 64-pad, 61-pad), 14, MINT)
-    draw.polygon(points(17, 43, 17, 59 if tray else 56, 35, 43), fill=MINT)
-    stem = 9 if tray else 7
-    box((22, 19, 22+stem, 41), 2, INK)
-    box((22, 41-stem, 42, 41), 2, INK)
+    if tray:
+        # A freestanding bubble with a one-pixel keyline at 16 px.
+        box((0, 4, 63, 54), 16, INK)
+        draw.polygon(points(12, 42, 12, 64, 40, 42), fill=INK)
+        box((4, 8, 59, 50), 12, MINT)
+        draw.polygon(points(16, 42, 16, 56, 34, 42), fill=MINT)
+        box((20, 16, 28, 40), 1, INK)
+        box((20, 32, 44, 40), 1, INK)
+    else:
+        box((1, 1, 63, 63), 15, INK)
+        box((11, 11, 53, 50), 14, MINT)
+        draw.polygon(points(17, 43, 17, 56, 35, 43), fill=MINT)
+        box((22, 19, 29, 41), 2, INK)
+        box((22, 34, 42, 41), 2, INK)
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
 

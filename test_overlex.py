@@ -22,6 +22,7 @@ qt = QApplication.instance() or QApplication([])
 class Tests(unittest.TestCase):
     def test_drag(self):
         selector = app.RegionSelector()
+        selector._frame_gen = app._gen
         selector._origin = (0, 0)
         selector._frame = Image.new("RGB", (800, 600), "red")
         selector.begin(10, 30)
@@ -73,13 +74,73 @@ class Tests(unittest.TestCase):
             screen.monitors = [{}, dict(left=0, top=0, width=800, height=600)]
             screen.grab.return_value = Mock(size=(800, 600), bgra=bytes(800*600*4))
             selector.freeze(app._gen, 100, 100)
-            self.assertTrue(selector.isVisible())
-            self.assertFalse(selector.windowFlags() & app.Qt.WindowTransparentForInput)
+            self.assertFalse(selector.isVisible())
+            self.assertTrue(selector._watchdog.isSingleShot())
+            self.assertTrue(selector.windowFlags() & app.Qt.WindowTransparentForInput)
             with patch("threading.Thread"):
                 selector.word(app._gen, 100, 100)
             self.assertFalse(selector.isVisible())
             self.assertIsNone(selector._frame)
             screen.grab.assert_called_once()
+
+    def test_suppressed_drag(self):
+        selector = app.RegionSelector()
+        selector._origin = (0, 0)
+        selector._frame_gen = app._gen
+        selector._frame = Image.new("RGB", (800, 600), "red")
+        with patch.object(ctypes, "windll", create=True) as win, \
+                patch.object(app, "_armed", True), patch.object(app, "_middle_owned", True):
+            win.user32.GetAsyncKeyState.return_value = 0
+            selector.begin(10, 30)
+            selector.move_to(100, 80)
+            from PySide6.QtTest import QTest
+            QTest.qWait(250)
+            self.assertTrue(selector.isVisible())
+            self.assertTrue(selector.windowFlags() & app.Qt.WindowDoesNotAcceptFocus)
+            win.user32.GetAsyncKeyState.assert_not_called()
+            selector._expire()
+            self.assertFalse(selector.isVisible())
+            self.assertFalse(app._armed)
+            self.assertFalse(app._middle_owned)
+
+    def test_drag_reaches_ocr(self):
+        from PySide6.QtTest import QTest
+        selector = app.RegionSelector()
+        signals = app._Bus()
+        signals.freeze.connect(selector.freeze)
+        signals.sel_start.connect(selector.begin)
+        signals.sel_move.connect(selector.move_to)
+        signals.sel_end.connect(selector.finish)
+        data = Mock()
+        data.pt.x = data.pt.y = 20
+        import threading
+        done = threading.Event()
+        with patch.object(app, "bus", signals), patch.object(app, "_tray_ref", Mock()), \
+                patch.object(app, "_ms_listener", Mock()), patch.object(mss, "MSS") as grab, \
+                patch.object(ctypes, "windll", create=True) as win, \
+                patch.object(app, "_ocr", create=True, side_effect=lambda img: done.set() or []) as ocr:
+            screen = grab.return_value.__enter__.return_value
+            screen.monitors = [{}, dict(left=0, top=0, width=800, height=600)]
+            screen.grab.return_value = Mock(size=(800, 600), bgra=bytes(800*600*4))
+            win.user32.GetAsyncKeyState.side_effect = lambda key: 0x8000 if key == 0x11 else 0
+            app._win_event_filter(app.WM_MBUTTONDOWN, data)
+            for x, y in [(60, 45), (180, 90)]:
+                data.pt.x, data.pt.y = x, y
+                app._win_event_filter(0x0200, data)
+                QTest.qWait(150)
+                self.assertTrue(selector.isVisible())
+                self.assertEqual(selector.capture_rect(), (20, 20, x-20, y-20))
+            app._win_event_filter(app.WM_MBUTTONUP, data)
+            self.assertFalse(selector.isVisible())
+            self.assertTrue(done.wait(3))
+            self.assertEqual(ocr.call_args.args[0].size, (160*app.OCR_SCALE, 70*app.OCR_SCALE))
+
+    def test_notification(self):
+        tray = Mock()
+        tray.icon.return_value = app._make_icon()
+        self.assertFalse(tray.icon().isNull())
+        app.Tray.notify(tray, "OverLex", "Ready", 4000)
+        tray.showMessage.assert_called_once_with("OverLex", "Ready", tray.icon(), 4000)
 
     def test_adaptive_colors(self):
         for bg, fg in [((244, 232, 197), (0, 0, 0)), ((22, 30, 44), (255, 255, 255))]:
