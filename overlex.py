@@ -64,6 +64,7 @@ _TR_URL_FALLBACK = "https://api.mymemory.translated.net/get"
 
 _PS_BODY = r"""
 param([string]$imgPath)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 Add-Type -AssemblyName System.Drawing
 $null=[Windows.Graphics.Imaging.SoftwareBitmap,Windows.Foundation,ContentType=WindowsRuntime]
@@ -157,7 +158,7 @@ if _IS_WIN:
             r = subprocess.run(
                 ["powershell", "-NonInteractive", "-NoProfile",
                  "-ExecutionPolicy", "Bypass", "-File", str(_PS_SCRIPT), abs_tmp],
-                capture_output=True, text=True, timeout=12,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=12,
                 creationflags=subprocess.CREATE_NO_WINDOW)
             items = []
             for line in r.stdout.strip().splitlines():
@@ -213,7 +214,7 @@ _log("[OverLex] OCR ready")
 
 # == Qt =======================================================================
 
-from PySide6.QtWidgets import (QApplication, QWidget, QGraphicsDropShadowEffect,
+from PySide6.QtWidgets import (QApplication, QWidget,
                              QSystemTrayIcon, QMenu, QLabel)
 from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QRect
 from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
@@ -327,9 +328,22 @@ def _next_gen():
 _last_result_text = None
 
 def _looks_like_self_capture(source_text: str) -> bool:
-    global _last_result_text
-    t = source_text.strip().lower()
-    return bool(t) and _last_result_text is not None and t == _last_result_text.strip().lower()
+    previous_text = _last_result_text
+    if not previous_text:
+        return False
+    def tokens(text):
+        return re.findall(r"\w+", text.casefold())
+    source = tokens(source_text)
+    previous = tokens(previous_text)
+    if not source:
+        return False
+    if source == previous:
+        return True
+    # An adjacent line may intersect only a fragment of a Russian popup.
+    # Never suppress a shared English word (e.g. a product name).
+    if not re.search("[а-яё]", source_text.casefold()):
+        return False
+    return any(previous[i:i+len(source)] == source for i in range(len(previous)))
 
 def _start_at(x, y):
     gen = _next_gen()
@@ -710,9 +724,6 @@ class Overlay(QWidget):
             self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.mousePressEvent = lambda _: self.hide()
-        sh = QGraphicsDropShadowEffect(self)
-        sh.setBlurRadius(30); sh.setOffset(0,4); sh.setColor(QColor(0,0,0,185))
-        self.setGraphicsEffect(sh)
         self._colors = _card_colors(None)
         self._timer = QTimer(self); self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
@@ -720,10 +731,8 @@ class Overlay(QWidget):
         self._excluded = False
 
     def present(self, gen, sx, sy, word, colors=None):
-        global _last_result_text
         if gen != _gen: return
         self._colors = _card_colors(colors)
-        _last_result_text = word
         _log(f"[overlay] present() applying word={word!r}")
         sx, sy = _phys_to_logical(sx, sy)
         self._text = word
@@ -737,10 +746,7 @@ class Overlay(QWidget):
         w = min(fm.horizontalAdvance(word)+PAD_H*2+ABAR+6, OW)
         h = fm.height()+PAD_V*2
         self.setFixedSize(w,h); self._place(sx,sy)
-        # See BlockOverlay.present() for why this repaint happens before
-        # show()/raise() - forces the new text to be painted before the
-        # window is made visible again, so a stale frame can't flash.
-        self.repaint()
+        if gen != _gen: return
         self.show()
         if _IS_MAC: self.raise_()
         # Applied post-show, on the same, now-final native window handle a
@@ -777,9 +783,6 @@ class BlockOverlay(QWidget):
             self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.mousePressEvent = lambda _: self.hide()
-        sh = QGraphicsDropShadowEffect(self)
-        sh.setBlurRadius(30); sh.setOffset(0,4); sh.setColor(QColor(0,0,0,185))
-        self.setGraphicsEffect(sh)
         self._colors = _card_colors(None)
         self._timer = QTimer(self); self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
@@ -793,10 +796,8 @@ class BlockOverlay(QWidget):
         self._excluded = False
 
     def present(self, gen, sx, sy, text, colors=None):
-        global _last_result_text
         if gen != _gen: return
         self._colors = _card_colors(colors)
-        _last_result_text = text
         _log(f"[block] present() applying text={text!r}")
         sx, sy = _phys_to_logical(sx, sy)
         maxw = BW-PAD_H*2-ABAR-6
@@ -808,12 +809,7 @@ class BlockOverlay(QWidget):
         h = min(self._label.height()+PAD_V*2, MAX_BH)
         self.setFixedSize(w,h); self._label.move(ABAR+PAD_H,PAD_V)
         _place_near(self, sx, sy)
-        # Force the new text to actually be painted now (synchronously), before
-        # show()/raise() make the window visible again - otherwise a widget
-        # that's being re-shown very soon after a previous present() can have
-        # its repaint scheduled but not yet processed, and the compositor can
-        # briefly present the OLD frame's pixels on the first shown frame.
-        self._label.repaint(); self.repaint()
+        if gen != _gen: return
         self.show()
         if _IS_MAC: self.raise_()
         # See Overlay.present() for why this is applied post-show rather than
@@ -828,7 +824,41 @@ class BlockOverlay(QWidget):
     def paintEvent(self,_):
         p=QPainter(self); _paint_card(p,self.width(),self.height(),self._colors)
 
-# == Region selector (drag-to-select rubber band for sentence mode) ==========
+class ResultPresenter(QObject):
+    """Own at most one single-use popup. All slots run on the GUI thread."""
+    def __init__(self, signals):
+        super().__init__()
+        self.popup = None
+        signals.hide_now.connect(self.clear)
+        signals.show.connect(self.word)
+        signals.show_block.connect(self.block)
+
+    def clear(self):
+        if self.popup is not None:
+            previous, self.popup = self.popup, None
+            previous.hide()
+            previous.deleteLater()
+
+    def word(self, gen, x, y, text, colors):
+        self._show(Overlay, gen, x, y, text, colors)
+
+    def block(self, gen, x, y, text, colors):
+        self._show(BlockOverlay, gen, x, y, text, colors)
+
+    def _show(self, kind, gen, x, y, text, colors):
+        global _last_result_text
+        if gen != _gen:
+            return
+        self.clear()
+        self.popup = kind()
+        self.popup.present(gen, x, y, text, colors)
+        if gen != _gen:
+            self.clear()
+            return
+        _last_result_text = text
+
+
+# == Region selector ==========================================================
 
 def _exclude_from_capture(widget):
     # This overlay sits directly on top of the exact area we're about to
@@ -1003,7 +1033,7 @@ class RegionSelector(QWidget):
         if gen != _gen or (_IS_WIN and (self._frame is None or self._frame_gen != gen)):
             self.cancel()
             return
-        self.move_to(x, y)
+        self._raw_b = (x, y)
         l, t, w, h = self.capture_rect()
         if w < 8 or h < 8:
             self.cancel()
@@ -1184,14 +1214,7 @@ def main():
             return
     app.setWindowIcon(_make_icon())
     _tray_ref = Tray(app.windowIcon(), app)
-    # Overlay/BlockOverlay now self-exclude from screen capture the first time
-    # they're shown (see their present() methods) - these popups sit on top of
-    # the exact screen area a later capture may target (e.g. re-selecting the
-    # same/overlapping text), and without that, OCR could read back a popup's
-    # OWN (already-translated) rendered text on the next try, which
-    # "translates" to itself and looks like the result never changes.
-    ov = Overlay(); bus.show.connect(ov.present); bus.hide_now.connect(ov.hide)
-    blk = BlockOverlay(); bus.show_block.connect(blk.present); bus.hide_now.connect(blk.hide)
+    presenter = ResultPresenter(bus)
     sel = RegionSelector()
     bus.sel_start.connect(sel.begin)
     bus.sel_move.connect(sel.move_to)

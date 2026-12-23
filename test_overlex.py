@@ -161,6 +161,75 @@ class Tests(unittest.TestCase):
                 app._log("Перевод")
                 self.assertEqual(log.getvalue(), "Перевод\n")
 
+    def test_repeated_lines(self):
+        signals = app._Bus()
+        presenter = app.ResultPresenter(signals)
+        frame = Image.new("RGB", (320, 90), "white")
+        from PIL import ImageDraw, ImageFont
+        import sys
+        live = sys.platform == "win32"
+        if live:
+            draw = ImageDraw.Draw(frame)
+            font = ImageFont.truetype("arial.ttf", 30)
+            for y, line in enumerate(("London", "Berlin")):
+                draw.text((12, 45*y+2), line, font=font, fill="black")
+        else:
+            frame.paste("black", (0, 45, 320, 90))
+
+        def recognize(image):
+            if live:
+                return real_ocr(image)
+            return [([[0, 0], [100, 40]], "London" if image.getpixel((0, 0))[0] else "Berlin", 1)]
+
+        real_ocr = getattr(app, "_ocr", None)
+        translations = {"London": "Лондон", "Berlin": "Берлин"}
+        snapshots = []
+        with patch.object(app, "bus", signals), patch.object(app, "_last_result_text", None), \
+                patch.object(app, "_cache", app.OrderedDict()), \
+                patch.object(app, "_ocr", recognize, create=True), \
+                patch.object(app, "_exclude_from_capture"), \
+                patch.object(app, "_tr_google", side_effect=translations.get) as google:
+            for y, expected in [(0, "Лондон"), (45, "Берлин"), (0, "Лондон")]:
+                gen = app._next_gen()
+                previous = presenter.popup
+                signals.hide_now.emit()
+                if previous is not None:
+                    self.assertFalse(previous.isVisible())
+                selector = app.RegionSelector()
+                selector._origin = (0, 0)
+                selector._frame = frame
+                crop = selector.crop(0, y, 320, 45)
+                app._run_region(0, y, 320, 45, gen, crop)
+                qt.processEvents()
+                self.assertIsNotNone(presenter.popup)
+                self.assertIsNot(presenter.popup, previous)
+                self.assertEqual(presenter.popup._label.text(), expected)
+                snapshots.append(presenter.popup.grab().toImage())
+            self.assertNotEqual(snapshots[0], snapshots[1])
+            self.assertEqual(google.call_count, 2)
+            presenter.clear()
+
+    def test_queued_old_result(self):
+        import threading
+        signals = app._Bus()
+        presenter = app.ResultPresenter(signals)
+        old = app._next_gen()
+        worker = threading.Thread(target=signals.show_block.emit,
+                                  args=(old, 100, 100, "Старая строка", None))
+        worker.start()
+        worker.join()
+        with patch.object(app, "_exclude_from_capture"), patch.object(app, "_last_result_text", None):
+            signals.show.emit(app._next_gen(), 100, 140, "Новая", None)
+            qt.processEvents()
+            self.assertEqual(presenter.popup._text, "Новая")
+            self.assertTrue(presenter.popup.isVisible())
+            presenter.clear()
+
+    def test_partial_popup(self):
+        with patch.object(app, "_last_result_text", "Открыть меню Windows."):
+            self.assertTrue(app._looks_like_self_capture("Открыть\nменю"))
+            self.assertFalse(app._looks_like_self_capture("Windows"))
+
     def test_release(self):
         url = f"https://github.com/{updates.REPO}/releases/download/v1.2.10/{updates.NAME}"
         asset = dict(name=updates.NAME, browser_download_url=url, size=3,
