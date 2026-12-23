@@ -123,7 +123,8 @@ public static class OcrHelper {
 '@
     $csPath = Join-Path $env:TEMP "OverLexOcrHelper_v2.cs"
     Set-Content -Path $csPath -Value $csSource -Encoding UTF8
-    $refs = @($mscorlibDll, $systemRuntimeDll, "$winmdDir\Windows.Foundation.winmd", "$winmdDir\Windows.Media.winmd", "$winmdDir\Windows.Graphics.winmd") -join ";"
+    $winRuntimeDll = Resolve-RefAssembly "System.Runtime.WindowsRuntime"
+    $refs = @($mscorlibDll, $systemRuntimeDll, $winRuntimeDll, "$winmdDir\Windows.Foundation.winmd", "$winmdDir\Windows.Media.winmd", "$winmdDir\Windows.Graphics.winmd") -join ";"
     $cscOut = & $csc /nologo /target:library "/out:$dllPath" "/reference:$refs" $csPath 2>&1
     if ($LASTEXITCODE -ne 0) { throw "csc.exe failed: $cscOut" }
 }
@@ -589,7 +590,7 @@ def _run_region(l, t, w, h, gen, img=None):
             # Retry the very same selection at a smaller scale with a margin.
             from PIL import ImageOps
             retry = img.copy()
-            retry.thumbnail((1200, 800))
+            retry.thumbnail((min(1200, max(1, img.width*2//3)), min(800, max(1, img.height*2//3))))
             rows = _ocr(ImageOps.expand(retry, border=20, fill=retry.getpixel((0, 0))))
         text = _group_text(rows)
         _log(f"[region] gen={gen} ocr rows={len(rows)} grouped={text!r}")
