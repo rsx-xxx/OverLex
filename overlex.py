@@ -89,7 +89,7 @@ $systemRuntimeDll = Resolve-RefAssembly "System.Runtime"
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { $csc = "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe" }
 
-$dllPath = Join-Path $env:TEMP "OverLexOcrHelper.dll"
+$dllPath = Join-Path $env:TEMP "OverLexOcrHelper_v2.dll"
 if (-not (Test-Path $dllPath)) {
     # Poll Status/GetResults directly instead of using AsTask<T>: AsTask comes from
     # System.Runtime.WindowsRuntime.dll, which carries its own embedded definition of
@@ -102,17 +102,26 @@ using Windows.Foundation;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
 public static class OcrHelper {
-    public static OcrResult Recognize(SoftwareBitmap bitmap) {
+    public static string Recognize(SoftwareBitmap bitmap) {
         var engine = OcrEngine.TryCreateFromUserProfileLanguages();
         if (engine == null) throw new System.Exception("No OCR engine available for the current user profile languages");
         var op = engine.RecognizeAsync(bitmap);
         while (op.Status == AsyncStatus.Started) { System.Threading.Thread.Sleep(5); }
         if (op.Status == AsyncStatus.Error) { throw new System.Exception("OCR failed: " + op.ErrorCode); }
-        return op.GetResults();
+        var output = new System.Text.StringBuilder();
+        var result = op.GetResults();
+        foreach (var line in result.Lines) {
+            foreach (var word in line.Words) {
+                var r = word.BoundingRect;
+                output.AppendFormat(System.Globalization.CultureInfo.InvariantCulture,
+                    "{0}|{1}|{2}|{3}|{4}\n", r.X, r.Y, r.Width, r.Height, word.Text);
+            }
+        }
+        return output.ToString();
     }
 }
 '@
-    $csPath = Join-Path $env:TEMP "OverLexOcrHelper.cs"
+    $csPath = Join-Path $env:TEMP "OverLexOcrHelper_v2.cs"
     Set-Content -Path $csPath -Value $csSource -Encoding UTF8
     $refs = @($mscorlibDll, $systemRuntimeDll, "$winmdDir\Windows.Foundation.winmd", "$winmdDir\Windows.Media.winmd", "$winmdDir\Windows.Graphics.winmd") -join ";"
     $cscOut = & $csc /nologo /target:library "/out:$dllPath" "/reference:$refs" $csPath 2>&1
@@ -134,18 +143,12 @@ $buffer = [System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExt
 $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::CreateCopyFromBuffer(
     $buffer, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [uint32]$w, [uint32]$h)
 
-$result = [OcrHelper]::Recognize($bitmap)
-
-foreach ($line in $result.Lines) {
-    foreach ($word in $line.Words) {
-        $r = $word.BoundingRect
-        Write-Output "$($r.X)|$($r.Y)|$($r.Width)|$($r.Height)|$($word.Text)"
-    }
-}
+[Console]::Write([OcrHelper]::Recognize($bitmap))
 """
 
 if _IS_WIN:
     import subprocess
+    _ocr_ready = threading.Event()
     _PS_SCRIPT = _data_dir / "_ocr_helper.ps1"
     _PS_SCRIPT.write_text(_PS_BODY, encoding="utf-8")
 
@@ -158,8 +161,12 @@ if _IS_WIN:
             r = subprocess.run(
                 ["powershell", "-NonInteractive", "-NoProfile",
                  "-ExecutionPolicy", "Bypass", "-File", str(_PS_SCRIPT), abs_tmp],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=12,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=12 if _ocr_ready.is_set() else 45,
                 creationflags=subprocess.CREATE_NO_WINDOW)
+            if r.returncode or r.stderr.strip():
+                raise RuntimeError(f"OCR helper failed ({r.returncode}): {r.stderr[:500]}")
+            _ocr_ready.set()
             items = []
             for line in r.stdout.strip().splitlines():
                 p = line.strip().split("|")
@@ -168,8 +175,6 @@ if _IS_WIN:
                     x,y,w,h = float(p[0]),float(p[1]),float(p[2]),float(p[3])
                     items.append(([[x,y],[x+w,y],[x+w,y+h],[x,y+h]], p[4], 1.0))
                 except: pass
-            if r.stderr and "error" in r.stderr.lower():
-                _log(f"[ocr] ps error: {r.stderr[:120]}")
             return items
         finally:
             try: os.unlink(tmp)
@@ -580,6 +585,12 @@ def _run_region(l, t, w, h, gen, img=None):
             img = ImageEnhance.Sharpness(img).enhance(1.5)
 
         rows = _ocr(img)
+        if _IS_WIN and not rows and gen == _gen:
+            # Retry the very same selection at a smaller scale with a margin.
+            from PIL import ImageOps
+            retry = img.copy()
+            retry.thumbnail((1200, 800))
+            rows = _ocr(ImageOps.expand(retry, border=20, fill=retry.getpixel((0, 0))))
         text = _group_text(rows)
         _log(f"[region] gen={gen} ocr rows={len(rows)} grouped={text!r}")
         if gen != _gen:

@@ -118,7 +118,7 @@ class Tests(unittest.TestCase):
         with patch.object(app, "bus", signals), patch.object(app, "_tray_ref", Mock()), \
                 patch.object(app, "_ms_listener", Mock()), patch.object(mss, "MSS") as grab, \
                 patch.object(ctypes, "windll", create=True) as win, \
-                patch.object(app, "_ocr", create=True, side_effect=lambda img: done.set() or []) as ocr:
+                patch.object(app, "_ocr", create=True, side_effect=lambda img: done.set() or [([[0, 0], [10, 10]], "", 1)]) as ocr:
             screen = grab.return_value.__enter__.return_value
             screen.monitors = [{}, dict(left=0, top=0, width=800, height=600)]
             screen.grab.return_value = Mock(size=(800, 600), bgra=bytes(800*600*4))
