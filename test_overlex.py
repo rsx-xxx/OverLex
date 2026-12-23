@@ -169,6 +169,10 @@ class Tests(unittest.TestCase):
         import sys
         live = sys.platform == "win32"
         if live:
+            # The offscreen Qt platform on Windows lacks native font discovery.
+            from PySide6.QtGui import QFontDatabase
+            font_path = os.path.join(os.environ["WINDIR"], "Fonts", "segoeui.ttf")
+            self.assertGreaterEqual(QFontDatabase.addApplicationFont(font_path), 0)
             draw = ImageDraw.Draw(frame)
             font = ImageFont.truetype("arial.ttf", 30)
             for y, line in enumerate(("London", "Berlin")):
@@ -203,9 +207,10 @@ class Tests(unittest.TestCase):
                 qt.processEvents()
                 self.assertIsNotNone(presenter.popup)
                 self.assertIsNot(presenter.popup, previous)
-                self.assertEqual(presenter.popup._label.text(), expected)
+                self.assertEqual(presenter.popup._text, expected)
                 snapshots.append(presenter.popup.grab().toImage())
             self.assertNotEqual(snapshots[0], snapshots[1])
+            self.assertEqual(snapshots[0], snapshots[2])
             self.assertEqual(google.call_count, 2)
             presenter.clear()
 

@@ -221,7 +221,7 @@ _log("[OverLex] OCR ready")
 # == Qt =======================================================================
 
 from PySide6.QtWidgets import (QApplication, QWidget,
-                             QSystemTrayIcon, QMenu, QLabel)
+                             QSystemTrayIcon, QMenu)
 from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QRect
 from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
                              QFontMetrics, QIcon, QPixmap,
@@ -785,56 +785,35 @@ class Overlay(QWidget):
 
 # == Block overlay (sentence / region-translate mode) ========================
 
-class BlockOverlay(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.setWindowFlags(Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|
-                            Qt.Tool|Qt.NoDropShadowWindowHint)
-        if _IS_WIN:
-            self.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
-            self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.mousePressEvent = lambda _: self.hide()
-        self._colors = _card_colors(None)
-        self._timer = QTimer(self); self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.hide)
-        fname = "Segoe UI" if _IS_WIN else "SF Pro Display"
-        self._label = QLabel(self)
-        self._label.setTextFormat(Qt.PlainText)
-        self._label.setWordWrap(True)
-        self._label.setFont(QFont(fname, 15, QFont.Medium))
-        self._label.setStyleSheet("color: #F6FCFA; background: transparent;")
-        self._label.setAlignment(Qt.AlignLeft|Qt.AlignTop)
-        self._excluded = False
+class BlockOverlay(Overlay):
+    """Draw directly on the same surface as the card, including wrapped text."""
+    _flags = Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap
 
     def present(self, gen, sx, sy, text, colors=None):
         if gen != _gen: return
         self._colors = _card_colors(colors)
-        _log(f"[block] present() applying text={text!r}")
-        sx, sy = _phys_to_logical(sx, sy)
-        maxw = BW-PAD_H*2-ABAR-6
-        self._label.setFixedWidth(maxw)
-        self._label.setStyleSheet(f"color: {self._colors[1].name()}; background: transparent;")
-        self._label.setText(text)
-        self._label.adjustSize()
-        w = BW
-        h = min(self._label.height()+PAD_V*2, MAX_BH)
-        self.setFixedSize(w,h); self._label.move(ABAR+PAD_H,PAD_V)
-        _place_near(self, sx, sy)
+        self._text = text
+        self._font = QFont("Segoe UI" if _IS_WIN else "SF Pro Display", 15, QFont.Medium)
+        width = BW - 2*PAD_H - ABAR - 6
+        bounds = QFontMetrics(self._font).boundingRect(
+            QRect(0, 0, width, 100000), int(self._flags), text)
+        self.setFixedSize(BW, min(MAX_BH, bounds.height() + 2*PAD_V))
+        self._content = QRect(ABAR + PAD_H, PAD_V, width, self.height()-2*PAD_V)
+        _place_near(self, *_phys_to_logical(sx, sy))
         if gen != _gen: return
         self.show()
         if _IS_MAC: self.raise_()
-        # See Overlay.present() for why this is applied post-show rather than
-        # once at construction time.
-        if not self._excluded:
-            _exclude_from_capture(self); self._excluded = True
-        if _IS_MAC:
-            try: _grab_focus(int(self.winId()))
-            except Exception as exc: _log(f"[focus] {exc}")
-        self.update(); self._timer.start(HIDE_MS)
+        _exclude_from_capture(self)
+        self.update()
+        self._timer.start(HIDE_MS)
 
-    def paintEvent(self,_):
-        p=QPainter(self); _paint_card(p,self.width(),self.height(),self._colors)
+    def paintEvent(self, _):
+        painter = QPainter(self)
+        _paint_card(painter, self.width(), self.height(), self._colors)
+        painter.setFont(self._font)
+        painter.setPen(self._colors[1])
+        painter.drawText(self._content, int(self._flags), self._text)
+
 
 class ResultPresenter(QObject):
     """Own at most one single-use popup. All slots run on the GUI thread."""
