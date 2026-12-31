@@ -598,6 +598,27 @@ def _group_text(rows):
         " ".join(w[3] for w in sorted(ln, key=lambda w: w[2]))
         for ln in lines)
 
+def _ends_sentence(text):
+    return text.rstrip('”’"\'»)]} ').endswith((".", "!", "?", "…"))
+
+
+def _wrapped_continuation(lines, left, top, height, text):
+    pl, pt, _, pb, previous = lines[-1]
+    # A lowercase continuation with a shared margin can have a smaller OCR
+    # box (especially a short final line). Check the spacing of the text rows.
+    reference = max(height, pb-pt)
+    if (_ends_sentence(previous) or not text[0].islower() or abs(left-pl) > .55*reference):
+        return False
+    if top-pb > 1.15*reference:
+        return False
+    if len(lines) == 1:
+        return True
+    _, above_top, _, above_bottom, _ = lines[-2]
+    previous_step = (pt+pb-above_top-above_bottom)/2
+    current_step = top+height/2-(pt+pb)/2
+    return .7*previous_step <= current_step <= 1.28*previous_step
+
+
 def _group_blocks(rows, selection=False):
     """Cluster OCR boxes from a whole screen into paragraphs.
     Keep the source line rectangles inside each paragraph."""
@@ -633,9 +654,11 @@ def _group_blocks(rows, selection=False):
                  and not previous.endswith((".", "!", "?", "…"))
                  and (pb-pt > 1.12*height or l-pl > .55*height)))
             # Text at a sentence ending followed by wider vertical spacing often starts a new paragraph.
-            gap = (.6 if previous.endswith((".", "!", "?", "…")) else .78) if selection else 1.1
-            if (aligned and not heading_break and -.2*height <= t-pb <= gap*height
-                    and .7*(pb-pt) <= height <= 1.5*(pb-pt)
+            gap = (.6 if _ends_sentence(previous) else .78) if selection else 1.1
+            standard = t-pb <= gap*height and .7*(pb-pt) <= height <= 1.5*(pb-pt)
+            continuation = (.55*(pb-pt) <= height <= 1.6*(pb-pt)
+                            and _wrapped_continuation(block[6], l, t, height, text))
+            if (aligned and not heading_break and -.2*height <= t-pb and (standard or continuation)
                     and min(r, pr) > max(l, pl)):
                 block[0], block[2], block[3] = min(l, block[0]), max(r, block[2]), max(b, block[3])
                 block[4] += " " + text
@@ -671,7 +694,7 @@ def _paragraph_chain(blocks, x, y):
         overlap = min(r, nr)-max(l, nl)
         alignment = min(abs(l-nl), abs(r-nr), abs(l+r-nl-nr)/2)
         limit = 2.1*h
-        if text.endswith((".", "!", "?", "…")):
+        if _ends_sentence(text):
             lines = chain[-1][6]
             limit = 1.9*h
             if len(lines) > 1:

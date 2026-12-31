@@ -513,6 +513,24 @@ class Tests(unittest.TestCase):
         self.assertEqual([card[3][1] for card in cards], [0, 0])
         self.assertEqual([card[6].left() for card in cards], [89, 89])
 
+    def test_hold_keeps_short_wrapped_tail_with_quote(self):
+        def row(left, top, right, bottom, text):
+            return [(left, top), (right, top), (right, bottom), (left, bottom)], text, 1
+
+        rows = [row(65, 30, 465, 60, '“A creature that survives through'),
+                row(65, 77, 510, 108, 'reliance on the group, and on greater'),
+                row(64, 127, 193, 150, 'creatures.”'),
+                row(64, 184, 426, 213, '“Another thought entirely.”')]
+        for point in ((260, 90), (105, 135)):
+            chain = app._paragraph_chain(app._group_blocks(rows, selection=True), *point)
+            self.assertEqual(len(chain), 1)
+            self.assertEqual(len(chain[0][6]), 3)
+            self.assertTrue(chain[0][4].endswith('creatures.”'))
+
+        # A real gap should still stop an unfinished fragment from pulling in nearby UI.
+        separated = rows[:2] + [row(65, 155, 193, 178, 'creatures.”')]
+        self.assertEqual([len(b[6]) for b in app._group_blocks(separated, selection=True)], [2, 1])
+
     def test_ctrl_middle_hold_routes_to_shared_selection(self):
         data = Mock()
         data.pt.x, data.pt.y = 120, 80
