@@ -38,8 +38,15 @@ jobs:
         shell: pwsh
         run: |
           $proc = Start-Process -FilePath "dist/OverLex/OverLex.exe" -PassThru
-          Start-Sleep -Seconds 5
+          # The bundled HID module has to load, or Steam Controller buttons do nothing.
+          $log = "$Env:LOCALAPPDATA\OverLex\overlex.log"
+          $padReady = $false
+          foreach ($i in 1..30) {
+            Start-Sleep -Seconds 1
+            if ((Test-Path $log) -and (Select-String -Path $log -SimpleMatch "[pad] listening" -Quiet)) { $padReady = $true; break }
+          }
           Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          if (-not $padReady) { Get-Content $log; throw "Controller listener did not start" }
           # Written to %LOCALAPPDATA%\OverLex, not next to the EXE - a Program Files install
           # only grants a normal user write access to their own per-user data dir.
           $ps1 = "$Env:LOCALAPPDATA\OverLex\_ocr_helper.ps1"

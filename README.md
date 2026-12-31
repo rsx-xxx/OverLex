@@ -29,6 +29,30 @@ metadata, and opens Setup for an in-place upgrade. This trusts the GitHub
 repository and release pipeline. The digest does not authenticate the publisher.
 Existing installations without the updater need one manual upgrade.
 
+## Controllers
+
+One button translates everything on screen, with each translation drawn over its
+original text. No cursor is needed. Press it again to dismiss the result.
+
+| Controller | Tap: whole screen | Hold: last selected area |
+|---|---|---|
+| Steam Controller (2026), Windows | `L5` | `L5` |
+| Xbox-compatible, Windows | View + right stick click | View + right stick click |
+| Anything through Steam Input | bind a button to `Ctrl+Alt+Home` | bind a button to `Ctrl+Alt+End` |
+
+- Choose `L4`, `L5`, `R4`, `R5` or **Off** under **Steam Controller button** in the tray.
+  Steam can stay open and no Steam layout is required. If your game layout already
+  uses that button, the game reacts to it too, so pick a free one.
+- The last area is the region you last dragged with the mouse gesture, such as a
+  dialogue box. Until you select one, holding translates the whole screen.
+- Use the Steam Input route for PlayStation, Switch and Steam Deck controls, the
+  original Steam Controller, and macOS (`Ctrl+Option+Home` / `End`). In the game's
+  controller layout, add the three keys to one button in that order. Do not also bind the button
+  selected in the tray, or both shortcuts fire and cancel each other.
+- Run games in borderless or windowed mode. Exclusive fullscreen hides overlays.
+- All recognized English text on the screen goes to the translation service,
+  including chat and names. OCR itself stays local.
+
 ## Download
 
 | Platform | Link |

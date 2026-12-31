@@ -4,6 +4,7 @@ OverLex - Screen Translation Overlay
 Ctrl + Middle Click (Win) / Option + Click (mac) -> instant EN->RU word translation.
 Same gesture, but drag before releasing -> select a region, OCR the whole thing,
 translate it as one block of text.
+Controller back button or Ctrl+Alt+Home -> translate the whole screen in place.
 Windows: PowerShell / Windows.Media.Ocr
 macOS:   Swift / Vision.framework
 """
@@ -12,6 +13,7 @@ from pathlib import Path
 from collections import OrderedDict
 import urllib.request, urllib.parse, json as _json
 
+import controllers
 import updates
 import mss
 from PIL import Image, ImageEnhance
@@ -59,6 +61,31 @@ CACHE_MAX  = 500
 APP_NAME   = "OverLex"
 _TR_URL    = "https://translate.googleapis.com/translate_a/single"
 _TR_URL_FALLBACK = "https://api.mymemory.translated.net/get"
+
+# == Settings =================================================================
+
+_SETTINGS_FILE = _data_dir / "settings.json"
+
+def _load_settings():
+    settings = {"pad_button": "L5"}
+    try:
+        stored = _json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
+        if stored.get("pad_button") in (None, *controllers.BUTTONS):
+            settings.update(stored)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError) as exc:
+        _log(f"[settings] {exc}")
+    return settings
+
+_settings = _load_settings()
+
+def _set_pad_button(name):
+    _settings["pad_button"] = name
+    try:
+        _SETTINGS_FILE.write_text(_json.dumps(_settings), encoding="utf-8")
+    except OSError as exc:
+        _log(f"[settings] {exc}")
 
 # == OCR ======================================================================
 
@@ -200,7 +227,7 @@ elif _IS_MAC:
             img.save(f.name); tmp = f.name
         try:
             r = subprocess.run([str(_SWIFT_BIN), tmp],
-                               capture_output=True, text=True, timeout=12)
+                               capture_output=True, text=True, timeout=45)  # first run loads the Vision model
             items = []
             for line in r.stdout.strip().splitlines():
                 p = line.strip().split("|")
@@ -237,6 +264,9 @@ class _Bus(QObject):
     word = Signal(int, int, int)
     sel_end = Signal(int, int, int)
     sel_cancel = Signal()
+    pad = Signal(str)
+    show_screen = Signal(int, object)
+    scan_done = Signal(int, str)
 bus = _Bus()
 
 # == Translation ==============================================================
@@ -370,8 +400,19 @@ def _cancel_selection():
     bus.sel_cancel.emit()
 
 
+# Steam Input can bind any controller button to these key combinations.
+_HOTKEYS = {pkeyboard.Key.home: "screen", pkeyboard.Key.end: "area"} \
+    if hasattr(pkeyboard.Key, "home") else {}
+_hot_down = set()
+
 def _kp(k):
     global _ctrl, _alt
+    if k in _HOTKEYS:
+        # A held button auto-repeats; only the first press may toggle.
+        if _ctrl and _alt and k not in _hot_down:
+            _hot_down.add(k)
+            bus.pad.emit(_HOTKEYS[k])
+        return
     if k in _CTRL_KEYS: _ctrl = True
     elif k in _ALT_KEYS: _alt = True
     elif k == pkeyboard.Key.esc:
@@ -382,6 +423,7 @@ def _kp(k):
 
 def _kr(k):
     global _ctrl, _alt
+    _hot_down.discard(k)
     if k in _CTRL_KEYS: _ctrl = False
     elif k in _ALT_KEYS: _alt = False
 
@@ -534,7 +576,115 @@ def _group_text(rows):
         " ".join(w[3] for w in sorted(ln, key=lambda w: w[2]))
         for ln in lines)
 
+def _group_blocks(rows):
+    """Cluster OCR boxes from a whole screen into paragraphs.
+    Returns [(left, top, right, bottom, text, line_height)] in reading order."""
+    boxes = []
+    for bbox, text, _ in rows:
+        if text.strip():
+            x, y, w, h = _rect(bbox)
+            boxes.append((x, y, x+w, y+h, text.strip()))
+    lines = []
+    for l, t, r, b, text in sorted(boxes):
+        for line in lines:
+            overlap = min(b, line[3]) - max(t, line[1])
+            height = max(b-t, line[3]-line[1])
+            if overlap >= .4*min(b-t, line[3]-line[1]) and l-line[2] <= 1.2*height:
+                line[1], line[2], line[3] = min(t, line[1]), max(r, line[2]), max(b, line[3])
+                line[4] += " " + text
+                break
+        else:
+            lines.append([l, t, r, b, text])
+    blocks = []
+    for l, t, r, b, text in sorted(lines, key=lambda line: (line[1], line[0])):
+        height = b-t
+        for block in blocks:
+            if (-.3*height <= t-block[3] <= .9*height
+                    and .6 <= height/block[5] <= 1.7
+                    and min(r, block[2]) > max(l, block[0])):
+                block[0], block[2], block[3] = min(l, block[0]), max(r, block[2]), max(b, block[3])
+                block[4] += " " + text
+                break
+        else:
+            blocks.append([l, t, r, b, text, height])
+    return [tuple(block) for block in blocks]
+
+def _worth_translating(text):
+    # Skips FPS counters, ammo, button glyphs and text that is already Russian.
+    if re.search("[А-Яа-яЁё]", text): return False
+    words = re.findall("[A-Za-z]{2,}", text)
+    if re.search(r"\d", text) and len(words) < 2:
+        return any(len(word) > 3 for word in words)
+    return any(len(word) > 2 for word in words)
+
+TR_BATCH_CHARS = 1500
+
+def _tr_many(texts):
+    """One request per batch of lines keeps a busy screen below the rate limit."""
+    batches, size = [], 0
+    for text in texts:
+        if not batches or size + len(text) > TR_BATCH_CHARS:
+            batches.append([]); size = 0
+        batches[-1].append(text); size += len(text) + 1
+    result = []
+    for batch in batches:
+        lines = [line.strip() for line in _tr("\n".join(batch)).split("\n")]
+        if len(lines) != len(batch):
+            lines = [_tr(text) for text in batch]
+        result += lines
+    return result
+
 # == Pipeline =================================================================
+
+MAX_BLOCKS = 40
+_last_region = None
+
+def _active_monitor():
+    """Monitor of the foreground window (a game may hide or lock the cursor)."""
+    x, y = _current_xy()
+    if _IS_WIN:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        rect = wintypes.RECT()
+        if u32.GetWindowRect(wintypes.HWND(u32.GetForegroundWindow()), ctypes.byref(rect)):
+            x, y = (rect.left+rect.right)//2, (rect.top+rect.bottom)//2
+    with mss.MSS() as sct:
+        monitors = sct.monitors[1:]
+    return next((m for m in monitors if m["left"] <= x < m["left"]+m["width"]
+                 and m["top"] <= y < m["top"]+m["height"]), monitors[0])
+
+def _run_screen(monitor, gen):
+    message = "Текст не найден"
+    try:
+        time.sleep(0.08)  # let a dismissed popup leave the screen
+        with mss.MSS() as sct:
+            raw = sct.grab(monitor)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        blocks = [b for b in _group_blocks(_ocr(img)) if _worth_translating(b[4])]
+        blocks = sorted(blocks, key=lambda b: (b[2]-b[0])*(b[3]-b[1]), reverse=True)[:MAX_BLOCKS]
+        blocks.sort(key=lambda b: (b[1], b[0]))
+        _log(f"[screen] gen={gen} blocks={len(blocks)}")
+        if gen != _gen or not blocks: return
+        translated = _tr_many([b[4] for b in blocks])
+        cards = [((l/img.width, t/img.height, r/img.width, b/img.height), h/img.height, text,
+                  _sample_colors(img.crop((int(l), int(t), int(r)+1, int(b)+1))))
+                 for (l, t, r, b, source, h), text in zip(blocks, translated)
+                 if text and text != source]
+        if cards:
+            bus.show_screen.emit(gen, cards)
+        else:
+            message = "Перевод недоступен"
+    except Exception as e:
+        message = "Ошибка перевода"
+        _log(f"[screen] gen={gen} {e}"); import traceback; _log(traceback.format_exc())
+    finally:
+        bus.scan_done.emit(gen, message)
+
+def _run_last_area(region, gen):
+    _run_region(*region, gen)
+    bus.scan_done.emit(gen, "Текст не найден")
 
 def _run(x, y, gen, frame=None):
     try:
@@ -849,6 +999,129 @@ class ResultPresenter(QObject):
         _last_result_text = text
 
 
+# == Whole-screen translation (controller mode) ===============================
+
+SCREEN_MS = 30000
+
+class ScreenOverlay(QWidget):
+    """Click-through layer with every translation drawn over its source text."""
+    _flags = Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap
+
+    def __init__(self, signals, presenter):
+        super().__init__()
+        self.setWindowFlags(Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|
+                            Qt.Tool|Qt.NoDropShadowWindowHint|
+                            Qt.WindowDoesNotAcceptFocus|Qt.WindowTransparentForInput)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self._presenter = presenter
+        self._cards = []; self._pending = None
+        self._timer = QTimer(self); self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.clear)
+        signals.pad.connect(self.action)
+        signals.hide_now.connect(self.clear)
+        signals.show_block.connect(self._popup_shown)
+        signals.show_screen.connect(self.present)
+        signals.scan_done.connect(self.finish)
+
+    def clear(self):
+        self._timer.stop()
+        self._pending = None
+        self._cards = []
+        self.hide()
+
+    def _popup_shown(self, *_):
+        # A bound method, not a lambda: a lambda would run on the worker thread.
+        self.clear()
+
+    def action(self, kind):
+        if _tray_ref and not _tray_ref.enabled: return
+        popup = self._presenter.popup
+        busy = self.isVisible() or (popup is not None and popup.isVisible())
+        gen = _next_gen()
+        bus.hide_now.emit()
+        bus.sel_cancel.emit()
+        if busy: return
+        try:
+            monitor = _active_monitor()
+        except Exception as exc:
+            _log(f"[screen] monitor lookup failed: {exc}"); return
+        lx, ly = _phys_to_logical(monitor["left"]+1, monitor["top"]+1)
+        screen = QApplication.screenAt(QPoint(int(lx), int(ly))) or QApplication.primaryScreen()
+        self.setGeometry(screen.geometry())
+        self._pending = gen
+        self._notice("Перевожу…", SCREEN_MS)
+        if kind == "area" and _last_region:
+            target, args = _run_last_area, (_last_region, gen)
+        else:
+            target, args = _run_screen, (monitor, gen)
+        threading.Thread(target=target, args=args, daemon=True).start()
+
+    def _notice(self, text, duration):
+        font = self._font(20)
+        metrics = QFontMetrics(font)
+        w, h = metrics.horizontalAdvance(text)+2*PAD_H, metrics.height()+2*PAD_V
+        rect = QRect((self.width()-w)//2, self.height()-h-48, w, h)
+        self._display([(rect, font, text, _card_colors(None))], duration)
+
+    @staticmethod
+    def _font(pixels):
+        font = QFont("Segoe UI" if _IS_WIN else "SF Pro Display")
+        font.setPixelSize(pixels); font.setWeight(QFont.DemiBold)
+        return font
+
+    def _display(self, cards, duration):
+        self._cards = cards
+        self.show()
+        if _IS_MAC: self.raise_()
+        _exclude_from_capture(self)
+        self.update()
+        self._timer.start(duration)
+
+    def finish(self, gen, message):
+        # Still pending means the scan ended without anything to show.
+        if gen == _gen and self._pending == gen:
+            self._pending = None
+            self._notice(message, 1500)
+
+    def present(self, gen, items):
+        if gen != _gen: return
+        self._pending = None
+        self._display(self._layout(items), SCREEN_MS)
+
+    def _layout(self, items):
+        W, H = self.width(), self.height()
+        cards, placed = [], []
+        for (l, t, r, b), line, text, colors in items:
+            left, top = int(l*W)-8, int(t*H)-4
+            width, height = int((r-l)*W)+16, int((b-t)*H)+8
+            width = min(max(width, 140), W)
+            # Russian runs longer than English: shrink a little, then grow downward.
+            size = max(16, min(48, int(line*H*.8)))
+            while True:
+                font = self._font(size)
+                needed = QFontMetrics(font).boundingRect(
+                    QRect(0, 0, width-16, 100000), int(self._flags), text).height()+8
+                if needed <= height or size <= 16: break
+                size -= 1
+            rect = QRect(left, top, width, max(height, needed))
+            for other in placed:
+                if rect.intersects(other): rect.moveTop(other.bottom()+2)
+            rect.moveLeft(max(0, min(rect.left(), W-rect.width())))
+            rect.moveTop(max(0, min(rect.top(), H-rect.height())))
+            placed.append(rect)
+            cards.append((rect, font, text, _card_colors(colors)))
+        return cards
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        for rect, font, text, (background, foreground, _accent) in self._cards:
+            p.setPen(Qt.NoPen); p.setBrush(background)
+            p.drawRoundedRect(rect, 6, 6)
+            p.setFont(font); p.setPen(foreground)
+            p.drawText(rect.adjusted(8, 4, -8, -4), int(self._flags), text)
+
 # == Region selector ==========================================================
 
 def _exclude_from_capture(widget):
@@ -1018,6 +1291,7 @@ class RegionSelector(QWidget):
         # connection auto-queued onto this widget's own thread - without that,
         # hide()/paint state here would be touched from the pynput listener
         # thread and the dimmed frame could get stuck on screen forever.
+        global _last_region
         self._watchdog.stop()
         self.hide()
         self._background = QPixmap()
@@ -1037,6 +1311,7 @@ class RegionSelector(QWidget):
             l, t = max(l, ox), max(t, oy)
             w, h = right-l, bottom-t
             img = self.crop(l, t, w, h)
+        _last_region = (l, t, w, h)
         threading.Thread(target=_run_region, args=(l, t, w, h, gen, img), daemon=True).start()
 
 # == Autostart ================================================================
@@ -1106,6 +1381,8 @@ class Tray(QSystemTrayIcon):
         self._a_auto.triggered.connect(lambda c: _autostart_set(c))
         self._menu.addAction(self._a_auto); self._menu.addSeparator()
 
+        if _IS_WIN:
+            self._setup_controller()
         if _IS_WIN and getattr(sys, "frozen", False):
             self._setup_updates()
         self._a_quit = QAction("Quit")
@@ -1116,6 +1393,18 @@ class Tray(QSystemTrayIcon):
 
     def notify(self, title, message, duration=10000):
         self.showMessage(title, message, self.icon(), duration)
+
+    def _setup_controller(self):
+        from PySide6.QtGui import QActionGroup
+        self._pad_menu = self._menu.addMenu("Steam Controller button")
+        self._pad_group = QActionGroup(self._pad_menu)
+        for label, name in [(n, n) for n in controllers.BUTTONS] + [("Off (all controllers)", None)]:
+            action = self._pad_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(_settings["pad_button"] == name)
+            action.triggered.connect(lambda _=False, n=name: _set_pad_button(n))
+            self._pad_group.addAction(action)
+        self._menu.addSeparator()
 
     updated = Signal(str, object, bool)
 
@@ -1207,6 +1496,7 @@ def main():
     _tray_ref = Tray(app.windowIcon(), app)
     presenter = ResultPresenter(bus)
     sel = RegionSelector()
+    screen = ScreenOverlay(bus, presenter)
     bus.sel_start.connect(sel.begin)
     bus.sel_move.connect(sel.move_to)
     bus.sel_end.connect(sel.finish)
@@ -1218,6 +1508,8 @@ def main():
     ms = pmouse.Listener(on_move=_mm, on_click=_mc_guard, **_mouse_kwargs)
     _ms_listener = ms
     kb.daemon = ms.daemon = True; kb.start(); ms.start()
+    if _IS_WIN:
+        controllers.Listener(lambda: _settings["pad_button"], bus.pad.emit, _log).start()
     _log("[main] listeners OK")
 
     if _IS_MAC and not _mac_accessibility_trusted():

@@ -235,6 +235,115 @@ class Tests(unittest.TestCase):
             self.assertTrue(app._looks_like_self_capture("Открыть\nменю"))
             self.assertFalse(app._looks_like_self_capture("Windows"))
 
+    def test_steam_report(self):
+        import controllers
+        for report_id in (0x42, 0x45, 0x47):
+            report = [report_id, 9] + list((0x00040000).to_bytes(4, "little")) + [0]*40
+            self.assertEqual(controllers.steam_buttons(report), controllers.BUTTONS["L5"])
+        self.assertIsNone(controllers.steam_buttons([0x43] + [255]*13))
+        self.assertIsNone(controllers.steam_buttons([]))
+
+    def test_pad_gesture(self):
+        import controllers
+        gesture = controllers.Gesture()
+        steps = [(True, 0), (True, .1), (False, .2), (False, .3),
+                 (True, 1), (True, 1.5), (True, 2), (False, 2.1)]
+        self.assertEqual([gesture.feed(*step) for step in steps],
+                         [None, None, "screen", None, None, "area", None, None])
+
+    def test_steam_reader(self):
+        import controllers
+        press = [0x42, 1] + list(controllers.BUTTONS["L5"].to_bytes(4, "little")) + [0]*40
+        release = [0x42, 2] + [0]*44
+        hid = Mock()
+        hid.device.return_value.read.side_effect = [release, press, [], release, OSError("gone")]
+        actions = []
+        listener = controllers.Listener(lambda: "L5", actions.append, Mock())
+        listener._open.add(b"pad")
+        listener._read_steam(hid, b"pad")
+        self.assertEqual(actions, ["screen"])
+        self.assertFalse(listener._open)
+        hid.device.return_value.write.assert_not_called()
+        hid.device.return_value.send_feature_report.assert_not_called()
+
+    def test_hotkey_repeat(self):
+        class Key:
+            home = object()
+        signals = Mock()
+        with patch.object(app, "_HOTKEYS", {Key.home: "screen"}), patch.object(app, "bus", signals), \
+                patch.object(app, "_ctrl", True), patch.object(app, "_alt", True):
+            app._kp(Key.home); app._kp(Key.home)
+            signals.pad.emit.assert_called_once_with("screen")
+            app._kr(Key.home); app._kp(Key.home)
+            self.assertEqual(signals.pad.emit.call_count, 2)
+            app._kr(Key.home)
+
+    def test_blocks(self):
+        def word(x, y, w, text):
+            return [[x, y], [x+w, y], [x+w, y+20], [x, y+20]], text, 1
+        rows = [word(10, 10, 50, "Find"), word(66, 12, 40, "the"), word(10, 36, 60, "sword"),
+                word(600, 10, 80, "Inventory"), word(10, 300, 40, "60")]
+        blocks = app._group_blocks(rows)
+        self.assertEqual([b[4] for b in blocks], ["Find the sword", "Inventory", "60"])
+        self.assertEqual(blocks[0][:4], (10, 10, 106, 56))
+        self.assertEqual([app._worth_translating(b[4]) for b in blocks], [True, True, False])
+        self.assertFalse(app._worth_translating("Перевод Windows"))
+        self.assertFalse(app._worth_translating("60 FPS"))
+        self.assertTrue(app._worth_translating("Map"))
+
+    def test_batch_translation(self):
+        with patch.object(app, "_tr", side_effect=lambda t: t.upper()) as tr:
+            self.assertEqual(app._tr_many(["one", "two"]), ["ONE", "TWO"])
+            tr.assert_called_once()
+        with patch.object(app, "_tr", side_effect=lambda t: t.replace("\n", " ").upper()):
+            self.assertEqual(app._tr_many(["one", "two"]), ["ONE", "TWO"])
+
+    def test_screen_toggle(self):
+        from PySide6.QtTest import QTest
+        signals = app._Bus()
+        presenter = app.ResultPresenter(signals)
+        monitor = dict(left=0, top=0, width=800, height=600)
+        rows = [([[40, 400], [300, 400], [300, 430], [40, 430]], "Open the door", 1)]
+        with patch.object(app, "bus", signals), patch.object(mss, "MSS") as grab, \
+                patch.object(app, "_tray_ref", None), \
+                patch.object(app, "_active_monitor", return_value=monitor), \
+                patch.object(app, "_exclude_from_capture"), \
+                patch.object(app, "_ocr", create=True, return_value=rows) as ocr, \
+                patch.object(app, "_tr", return_value="Откройте дверь"):
+            screen = grab.return_value.__enter__.return_value
+            screen.grab.return_value = Mock(size=(800, 600), bgra=bytes(800*600*4))
+            overlay = app.ScreenOverlay(signals, presenter)
+
+            def settle():
+                for _ in range(200):
+                    if overlay._pending is None: return
+                    QTest.qWait(50)
+                self.fail("scan did not finish")
+
+            signals.pad.emit("screen")
+            self.assertEqual(overlay._cards[0][2], "Перевожу…")
+            settle()
+            self.assertEqual([c[2] for c in overlay._cards], ["Откройте дверь"])
+            self.assertTrue(overlay.rect().contains(overlay._cards[0][0]))
+            self.assertTrue(overlay.windowFlags() & app.Qt.WindowTransparentForInput)
+            overlay.grab()
+            signals.pad.emit("screen")
+            self.assertFalse(overlay.isVisible())
+            ocr.return_value = []
+            signals.pad.emit("area")
+            settle()
+            self.assertEqual(overlay._cards[0][2], "Текст не найден")
+            overlay.clear()
+
+    @unittest.skipUnless(os.name == "nt", "Windows HID and XInput")
+    def test_windows_controller_apis(self):
+        import controllers
+        import hid
+        self.assertIsInstance(hid.enumerate(controllers.VALVE, 0), list)
+        state = controllers._XInputState()
+        self.assertEqual(ctypes.sizeof(state), 16)
+        self.assertIn(ctypes.WinDLL("xinput1_4").XInputGetState(0, ctypes.byref(state)), (0, 1167))
+
     def test_release(self):
         url = f"https://github.com/{updates.REPO}/releases/download/v1.2.10/{updates.NAME}"
         asset = dict(name=updates.NAME, browser_download_url=url, size=3,
