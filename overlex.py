@@ -623,8 +623,12 @@ def _group_blocks(rows, selection=False):
         for block in blocks:
             pl, pt, pr, pb, previous = block[6][-1]
             aligned = min(abs(l-pl), abs(r-pr), abs(l+r-pl-pr)/2) <= height
+            words = previous.split()
+            name_heading = (len(block[6]) == 1 and 2 <= len(words) <= 5
+                            and all(word[0].isupper() and word[-1].isalpha() for word in words)
+                            and len(text.split()) >= 5 and text[0].isupper() and not text.isupper())
             heading_break = selection and not text.isupper() and (
-                (previous.isupper() and pr-pl < .8*(r-l)) or
+                (previous.isupper() and (pr-pl < .8*(r-l) or len(block[6]) == 1)) or name_heading or
                 (len(previous.split()) <= 4 and len(text.split()) >= 5 and pr-pl < .65*(r-l)
                  and not previous.endswith((".", "!", "?", "…"))
                  and (pb-pt > 1.12*height or l-pl > .55*height)))
@@ -1671,9 +1675,19 @@ class ScreenOverlay(QWidget):
             rects = [rect.translated(offset) for rect in rects]
             anchors = ([rect.left() for rect in rects], [rect.center().x() for rect in rects],
                        [rect.right() for rect in rects])
-            align = min(range(len(anchors)), key=lambda i: max(anchors[i])-min(anchors[i]))
+            spread = [max(values)-min(values) for values in anchors]
+            # Small OCR shifts in a flush-left paragraph are weaker evidence than
+            # the shared left margin. Near-equal line widths can make the centers tie.
+            tolerance = .15*min(rect.height() for rect in rects)
+            align = 0 if spread[0] <= min(spread)+tolerance else spread.index(min(spread))
+            room_anchors = [QRect(rect) for rect in rects]
+            if align == 0 and spread[0] <= tolerance:
+                left = max(anchors[0])
+                for rect in room_anchors:
+                    if rect.right() >= left:
+                        rect.setLeft(left)
             rooms = [self._text_rooms(rect, self._line_rect(patch[4]).translated(offset), align)
-                     for rect, patch in zip(rects, patches)]
+                     for rect, patch in zip(room_anchors, patches)]
             natural, expanded = zip(*((r.intersected(safe), e.intersected(safe)) for r, e in rooms))
             text = " ".join(text.split())
             size = max(1, round(size_ratio*self.height()))

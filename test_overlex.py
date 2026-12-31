@@ -493,6 +493,26 @@ class Tests(unittest.TestCase):
         self.assertTrue(chain[0][4].startswith("Reeds."))
         self.assertEqual(len(chain[0][6]), 2)
 
+    def test_wide_speaker_heading_and_nearly_aligned_body(self):
+        def row(l, t, r, b, text):
+            return [(l, t), (r, t), (r, b), (l, b)], text, 1
+
+        for heading in ("MAGISTER NICHOLAS DARROW", "Magister Nicholas Darrow"):
+            rows = [row(65, 60, 465, 98, heading),
+                    row(85, 108, 445, 143, "He furrows his brow. The moonlight"),
+                    row(91, 150, 439, 187, "makes him look like a marble bust.")]
+            blocks = app._group_blocks(rows, selection=True)
+            self.assertEqual([len(block[6]) for block in blocks], [1, 2])
+            self.assertEqual(app._point_block(blocks, 340, 168), blocks[1:])
+        overlay = app.ScreenOverlay(app.bus, app.ResultPresenter(app.bus))
+        overlay.resize(600, 300)
+        bounds = ((85/600, 108/300, 445/600, 143/300), (89/600, 150/300, 441/600, 187/300))
+        patches = [(rect, rect, Image.new("RGB", (100, 35)), (240, 218, 170), rect) for rect in bounds]
+        cards = overlay._layout([("Он хмурит брови. В лунном свете он похож на мраморный бюст.",
+                                  patches, typography.Face("Arial"), 34/300, None)])
+        self.assertEqual([card[3][1] for card in cards], [0, 0])
+        self.assertEqual([card[6].left() for card in cards], [89, 89])
+
     def test_ctrl_middle_hold_routes_to_shared_selection(self):
         data = Mock()
         data.pt.x, data.pt.y = 120, 80
