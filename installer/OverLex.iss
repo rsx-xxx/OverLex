@@ -1,6 +1,6 @@
 ; Inno Setup script for OverLex.
 ; Built by CI via: ISCC installer\OverLex.iss /DAppVersion=<version>
-; Expects dist\OverLex\ (the PyInstaller onedir output) and build\icon.ico to already
+; Expects dist\OverLex\ (the PyInstaller onedir output) and build\setup.ico to already
 ; exist - run build_win.py first.
 ;
 #ifndef AppVersion
@@ -25,7 +25,7 @@ OutputBaseFilename=OverLex-Setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-SetupIconFile=..\build\icon.ico
+SetupIconFile=..\build\setup.ico
 ; Program Files is a per-machine location, so writing to it needs elevation - that
 ; UAC prompt is unavoidable on Windows. The installed app itself still runs unprivileged.
 PrivilegesRequired=admin

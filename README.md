@@ -30,7 +30,7 @@ For paragraph selection, point at the text and hold `Ctrl` + middle mouse on Win
 
 ## 🎮 Steam Controller and Steam Input
 
-On Windows, the **2026 Steam Controller** uses **L5** by default. Change it under **Steam Controller button** in the OverLex tray menu.
+On Windows, the **2026 Steam Controller** uses **L5** by default. The **Steam Controller button** tray menu shows a diagram for each back button.
 
 | Back-button gesture | Result |
 | --- | --- |
@@ -39,7 +39,9 @@ On Windows, the **2026 Steam Controller** uses **L5** by default. Change it unde
 | Keep holding after the glow fills | After a short pause, add the next nearby paragraph in the same column |
 | Hold and drag diagonally with the trackpad, then release | Translate the text inside the outline in place |
 
-The cursor pulses after about half a second while OCR finds the paragraph. The glow spreads outward from the pointer, then pauses for just over a second after filling each paragraph. Release as soon as the last paragraph you want starts to glow. A light travels around the border while OverLex translates highlighted text in the background. Results appear on release, or as soon as they're ready. Translations leave a small margin around the edges of the display.
+The cursor pulses after about half a second while OCR finds the paragraph. The glow picks up the color of the surrounding area and spreads outward from the pointer. It pauses for just over a second after filling each paragraph. Release as soon as the last paragraph you want starts to glow. A light travels around the border while OverLex translates highlighted text in the background. Results appear on release, or as soon as they're ready. Translations leave a small margin around the edges of the display.
+
+Press any button on a natively supported Steam or Xbox-compatible controller to clear a translation. Clicking a trackpad counts as a press. Touching it to move the pointer leaves the translation visible. With keyboard-only Steam Input mappings, bind `Esc` to a button to dismiss translations.
 
 The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
 

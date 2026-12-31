@@ -15,7 +15,10 @@ VALVE = 0x28DE
 STEAM_CONTROLLERS = {0x1302, 0x1303, 0x1304, 0x1305}  # wired, Bluetooth, two dongles
 STATE_REPORTS = {0x42, 0x45, 0x47}
 BUTTONS = {"L4": 0x00020000, "L5": 0x00040000, "R4": 0x00000080, "R5": 0x00000100}
+STEAM_PRESS_MASK = 0x0CCFFFFF  # Buttons and clicks, excluding touch and grip sensing.
+STEAM_TRIGGER_CLICKS = (0x08000000, 0x00800000)
 XINPUT_CHORD = 0x0020 | 0x0080  # View + right stick click
+XINPUT_PRESS_MASK = 0xF3FF
 HOLD_S = 0.45
 RESCAN_S = 5
 
@@ -25,6 +28,15 @@ def steam_buttons(report):
     if len(report) < 6 or report[0] not in STATE_REPORTS:
         return None
     return int.from_bytes(bytes(report[2:6]), "little")
+
+
+def _steam_presses(report, buttons):
+    pressed = buttons & STEAM_PRESS_MASK
+    if len(report) >= 10:
+        for offset, flag in zip((6, 8), STEAM_TRIGGER_CLICKS):
+            if int.from_bytes(bytes(report[offset:offset+2]), "little", signed=True) > 4096:
+                pressed |= flag
+    return pressed
 
 
 class Gesture:
@@ -54,11 +66,26 @@ class _XInputState(ctypes.Structure):
                 ("triggers", ctypes.c_uint8 * 2), ("sticks", ctypes.c_int16 * 4)]
 
 
+def _xinput_buttons(state):
+    return ((state.buttons & XINPUT_PRESS_MASK)
+            | ((state.triggers[0] > 30) << 16) | ((state.triggers[1] > 30) << 17))
+
+
+def _xinput_events(gesture, previous, buttons, now):
+    if buttons & ~previous:
+        yield "xinput_press"
+    action = gesture.feed(buttons & XINPUT_CHORD == XINPUT_CHORD, now)
+    if action:
+        yield f"xinput_{action}"
+    if previous and not buttons:
+        yield "xinput_end"
+
+
 class Listener:
     """button() returns the selected back button name, or None when switched off."""
 
-    def __init__(self, button, action, log, select):
-        self._button, self._action, self._log = button, action, log
+    def __init__(self, button, log, select):
+        self._button, self._log = button, log
         self._select = select
         self._open = set()
         self._lock = threading.Lock()
@@ -66,11 +93,6 @@ class Listener:
     def start(self):
         for target in (self._scan_steam, self._poll_xinput):
             threading.Thread(target=target, daemon=True).start()
-
-    def _emit(self, kind):
-        if kind:
-            self._log(f"[pad] {kind}")
-            self._action(kind)
 
     def _scan_steam(self):
         try:
@@ -99,7 +121,7 @@ class Listener:
 
     def _read_steam(self, hid, path):
         device = hid.device()
-        active, seen = 0, False
+        active, previous, seen = 0, 0, False
         try:
             device.open_path(path)
             while True:
@@ -113,12 +135,17 @@ class Listener:
                     if not seen:
                         seen = True
                         self._log("[pad] Steam Controller reports received")
-                    down = buttons & wanted
+                    presses = _steam_presses(report, buttons)
+                    down = presses & wanted
                     if down and not active:
                         self._select("press", path)
-                    elif active and not down:
-                        self._select("release", path)
+                    else:
+                        if wanted and presses & ~previous & ~wanted:
+                            self._select("dismiss", path)
+                        if active and not down:
+                            self._select("release", path)
                     active = down
+                    previous = presses
         except (OSError, ValueError) as exc:
             if seen:
                 self._log(f"[pad] Steam Controller disconnected: {exc}")
@@ -136,6 +163,7 @@ class Listener:
             self._log(f"[pad] XInput unavailable: {exc}")
             return
         gestures = [Gesture() for _ in range(4)]
+        previous = [0] * 4
         retry = [0.0] * 4  # querying an empty slot is slow, so back off
         state = _XInputState()
         while True:
@@ -143,10 +171,17 @@ class Listener:
             for slot in range(4):
                 if now < retry[slot]:
                     continue
-                if get_state(slot, ctypes.byref(state)):
-                    retry[slot] = now + RESCAN_S
-                    gestures[slot] = Gesture()
+                disconnected = bool(get_state(slot, ctypes.byref(state)))
+                if disconnected or self._button() is None:
+                    if previous[slot]:
+                        self._select("xinput_end", slot)
+                        gestures[slot] = Gesture()
+                    previous[slot] = 0
+                    if disconnected:
+                        retry[slot] = now + RESCAN_S
                     continue
-                down = state.buttons & XINPUT_CHORD == XINPUT_CHORD
-                self._emit(gestures[slot].feed(down and self._button() is not None, now))
+                buttons = _xinput_buttons(state)
+                for event in _xinput_events(gestures[slot], previous[slot], buttons, now):
+                    self._select(event, slot)
+                previous[slot] = buttons
             time.sleep(0.03)

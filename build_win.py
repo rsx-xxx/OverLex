@@ -70,7 +70,9 @@ if __name__ == "__main__":
     build_dir.mkdir(exist_ok=True)
 
     icon_ico = build_dir / "icon.ico"
-    render(256).save(icon_ico, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+    render(256).save(icon_ico, sizes=sizes)
+    render(256, installer=True).save(build_dir / "setup.ico", sizes=sizes)
 
     version = os.environ.get("OVERLEX_VERSION", "0.0.0.0").lstrip("vV")
     channel = build_dir / "channel.txt"

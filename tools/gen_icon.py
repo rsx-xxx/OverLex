@@ -8,7 +8,7 @@ INK = "#112527"
 MINT = "#77F2C1"
 
 
-def render(size: int, *, tray: bool = False) -> Image.Image:
+def render(size: int, *, tray: bool = False, installer: bool = False) -> Image.Image:
     scale = max(8, (size * 2 + 63) // 64)
     image = Image.new("RGBA", (64 * scale,) * 2)
     draw = ImageDraw.Draw(image)
@@ -34,6 +34,11 @@ def render(size: int, *, tray: bool = False) -> Image.Image:
         draw.polygon(points(17, 43, 17, 56, 35, 43), fill=MINT)
         box((22, 19, 29, 41), 2, INK)
         box((22, 34, 42, 41), 2, INK)
+    if installer:
+        # Keep the app mark and add a download arrow that stays legible at 16 px.
+        draw.ellipse(points(34, 34, 64, 64), fill=INK)
+        draw.ellipse(points(37, 37, 62, 62), fill=MINT)
+        draw.polygon(points(47, 41, 52, 41, 52, 49, 57, 49, 49.5, 57, 42, 49, 47, 49), fill=INK)
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
 

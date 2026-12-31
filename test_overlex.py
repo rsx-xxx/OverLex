@@ -255,19 +255,70 @@ class Tests(unittest.TestCase):
 
     def test_steam_reader(self):
         import controllers
-        press = [0x42, 1] + list(controllers.BUTTONS["L5"].to_bytes(4, "little")) + [0]*40
-        release = [0x42, 2] + [0]*44
+        def report(buttons, trigger=0):
+            return [0x42, 1, *buttons.to_bytes(4, "little"), *trigger.to_bytes(2, "little"), *([0]*38)]
+
+        release, touch, face = report(0), report(0x00200000), report(0x00200001)
+        click, pull, press = report(0x00400000), report(0, trigger=8192), report(controllers.BUTTONS["L5"])
         hid = Mock()
-        hid.device.return_value.read.side_effect = [release, press, [], release, OSError("gone")]
+        hid.device.return_value.read.side_effect = [release, touch, face, face, release, click, release,
+                                                    pull, release, press, [], release, OSError("gone")]
         actions = []
-        listener = controllers.Listener(lambda: "L5", Mock(), Mock(),
+        listener = controllers.Listener(lambda: "L5", Mock(),
                                         lambda event, source: actions.append((event, source)))
         listener._open.add(b"pad")
         listener._read_steam(hid, b"pad")
-        self.assertEqual(actions, [("press", b"pad"), ("release", b"pad")])
+        self.assertEqual(actions, [("dismiss", b"pad")]*3 + [("press", b"pad"), ("release", b"pad")])
         self.assertFalse(listener._open)
         hid.device.return_value.write.assert_not_called()
         hid.device.return_value.send_feature_report.assert_not_called()
+
+    def test_xinput_button_edges_and_chord(self):
+        from controllers import Gesture, _XInputState, _xinput_buttons, _xinput_events
+
+        state = _XInputState()
+        state.buttons = 0x1000
+        state.triggers[0] = 32
+        self.assertEqual(_xinput_buttons(state), 0x11000)
+        gesture = Gesture()
+        self.assertEqual(list(_xinput_events(gesture, 0, 0x20, 0)), ["xinput_press"])
+        self.assertEqual(list(_xinput_events(gesture, 0x20, 0xA0, .1)), ["xinput_press"])
+        self.assertEqual(list(_xinput_events(gesture, 0xA0, 0xA0, .2)), [])
+        self.assertEqual(list(_xinput_events(gesture, 0xA0, 0, .3)), ["xinput_screen", "xinput_end"])
+
+    def test_controller_button_dismisses_overlay_and_consumes_xinput_chord(self):
+        signals = app._Bus()
+        presenter = app.ResultPresenter(signals)
+        overlay = app.ScreenOverlay(signals, presenter)
+        with patch.object(app, "bus", signals), patch.object(app, "_exclude_from_capture"), \
+                patch.object(overlay, "action") as shortcut, patch.object(app.time, "monotonic") as clock:
+            clock.return_value = 10
+            presenter.word(app._gen, 60, 60, "Перевод", None)
+            signals.pad_select.emit("dismiss", b"steam")
+            self.assertIsNone(presenter.popup)
+            clock.return_value = 11
+            overlay._notice("Перевод", 1000)
+            signals.pad_select.emit("xinput_press", 0)
+            self.assertFalse(overlay.isVisible())
+            clock.return_value = 12
+            signals.pad_select.emit("xinput_screen", 0)
+            shortcut.assert_not_called()
+            signals.pad_select.emit("xinput_end", 0)
+            signals.pad_select.emit("xinput_press", 0)
+            signals.pad_select.emit("xinput_screen", 0)
+            shortcut.assert_called_once_with("screen")
+
+    def test_scene_glow_and_controller_symbols(self):
+        dark = app._glow_color(Image.new("RGB", (80, 40), "#123947"), (0, 0, 80, 40))
+        light = app._glow_color(Image.new("RGB", (80, 40), "#E7B882"), (0, 0, 80, 40))
+        self.assertGreater(dark.blue(), dark.red())
+        self.assertGreater(light.red(), light.blue())
+        self.assertGreater(dark.lightness(), light.lightness())
+        icons = [app._controller_button_icon(button).pixmap(32).toImage() for button in app.controllers.BUTTONS]
+        for i, icon in enumerate(icons):
+            self.assertTrue(all(icon != other for other in icons[:i]))
+        from tools.gen_icon import render
+        self.assertNotEqual(render(16).tobytes(), render(16, installer=True).tobytes())
 
     def test_hotkey_repeat(self):
         class Key:
@@ -328,6 +379,7 @@ class Tests(unittest.TestCase):
                 self.assertFalse(overlay.isVisible())
                 self.assertIsNone(overlay._pulse)
                 self.assertEqual(worker.call_args.kwargs["args"], (monitor, app._gen, point, area, word))
+                overlay.clear()
             worker.reset_mock()
             signals.pad_select.emit("press", b"pad")
             signals.pad_select.emit("cancel", b"pad")
@@ -371,7 +423,8 @@ class Tests(unittest.TestCase):
 
             clock.return_value = 10.55
             overlay._track_pointer()
-            rect, progress, anchor = overlay._glow[0]
+            rect, progress, anchor, color = overlay._glow[0]
+            self.assertGreater(color.blue(), color.red())
             self.assertGreater(progress, 0)
             self.assertLess(progress, 1)
             rendered = overlay.grab().toImage()
@@ -393,7 +446,7 @@ class Tests(unittest.TestCase):
             self.assertEqual([call.args[-1] for call in submit.call_args_list],
                              ["Open the gate", "Follow the trail"])
             rendered = overlay.grab().toImage()
-            second, _, anchor = overlay._glow[1]
+            second, _, anchor, _ = overlay._glow[1]
             self.assertGreater(rendered.pixelColor(round(anchor.x()*scale), round(second.top()*scale)).alpha(), 0)
             self.assertEqual(rendered.pixelColor(round((second.right()-4)*scale), round(second.top()*scale)).alpha(), 0)
             signals.pad_select.emit("release", b"pad")
@@ -413,7 +466,12 @@ class Tests(unittest.TestCase):
 
             clock.return_value = 20
             signals.pad_select.emit("press", b"pad")
-            clock.return_value = 20.5
+            self.assertFalse(overlay.isVisible())
+            self.assertIsNone(overlay._selection)
+            signals.pad_select.emit("release", b"pad")
+            clock.return_value = 20.2
+            signals.pad_select.emit("press", b"pad")
+            clock.return_value = 20.75
             overlay._track_pointer()
             signals.pad_select.emit("release", b"pad")
             self.assertIs(worker.call_args.kwargs["target"], app._scan_pad_hold)

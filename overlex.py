@@ -1105,6 +1105,22 @@ def _sample_colors(img):
     return bg, fg, accent
 
 
+def _glow_color(img, bounds):
+    # The median favors the surrounding panel even when glyphs are bright.
+    l, t, r, b = bounds
+    bg, fg, _ = _sample_colors(img.crop((math.floor(l), math.floor(t), math.ceil(r), math.ceil(b))))
+    color = QColor(*bg)
+    hue = max(0, color.hslHueF())
+    saturation = min(.74, color.hslSaturationF()*.88)
+    return QColor.fromHslF(hue, saturation, .22 if fg[0] == 0 else .76)
+
+
+def _with_alpha(color, alpha):
+    result = QColor(color)
+    result.setAlpha(alpha)
+    return result
+
+
 def _card_colors(colors):
     if colors is None:
         return C_BG, C_TR, C_ACCENT
@@ -1308,6 +1324,7 @@ HOLD_PULSE_S = .24
 HOLD_SCAN_S = .22
 GLOW_FILL_S = .38
 GLOW_DWELL_S = 1.10
+PAD_DISMISS_GUARD_S = .10
 
 class ScreenOverlay(QWidget):
     """Click-through layer with every translation drawn over its source text."""
@@ -1331,6 +1348,9 @@ class ScreenOverlay(QWidget):
         self._activity.timeout.connect(self._track_activity)
         self._prefetched = []
         self._working_glow = []
+        self._glow_colors = []
+        self._consumed_xinput = set()
+        self._pad_dismiss_until = 0.0
         self._selection = None
         self._outline = QRect()
         self._pulse = None
@@ -1358,6 +1378,7 @@ class ScreenOverlay(QWidget):
             future.cancel()
         self._prefetched = []
         self._working_glow = []
+        self._glow_colors = []
         self._selection = None
         self._outline = QRect()
         self._pulse = None
@@ -1403,9 +1424,35 @@ class ScreenOverlay(QWidget):
         screen = QApplication.screenAt(QPoint(int(lx), int(ly))) or QApplication.primaryScreen()
         self.setGeometry(screen.geometry())
 
+    def _dismiss_translation(self):
+        popup = self._presenter.popup
+        if (self._selection is None and
+                (self._pending is not None or self.isVisible() or (popup is not None and popup.isVisible()))):
+            self._pad_dismiss_until = time.monotonic()+PAD_DISMISS_GUARD_S
+            _cancel_selection()
+            return True
+        return False
+
     def select(self, event, source):
+        if event == "dismiss":
+            self._dismiss_translation()
+            return
+        if event == "xinput_end":
+            self._consumed_xinput.discard(source)
+            return
+        if event == "xinput_press":
+            if self._dismiss_translation() or time.monotonic() < self._pad_dismiss_until:
+                self._consumed_xinput.add(source)
+            return
+        if event in ("xinput_screen", "xinput_area"):
+            if source not in self._consumed_xinput and time.monotonic() >= self._pad_dismiss_until:
+                self.action(event.removeprefix("xinput_"))
+            return
         if event == "press":
             if self._selection or (_tray_ref and not _tray_ref.enabled):
+                return
+            # Steam Input can surface the same physical press through HID and XInput.
+            if self._dismiss_translation() or time.monotonic() < self._pad_dismiss_until:
                 return
             _cancel_selection()
             self._begin_selection(source, _gen, _current_xy())
@@ -1472,7 +1519,7 @@ class ScreenOverlay(QWidget):
                 img, _, chain = preview
                 l, t, r, b, *_ = chain[0]
                 rect = self._line_rect((l/img.width, t/img.height, r/img.width, b/img.height))
-                self._show_working_glow([(rect, 1, QPointF(rect.center()))])
+                self._show_working_glow([(rect, 1, QPointF(rect.center()), _glow_color(img, (l, t, r, b)))])
             self._release_scan(monitor, gen, point, preview=preview)
         elif self._selection and self._selection[1] == gen:
             self._preview = preview
@@ -1489,6 +1536,8 @@ class ScreenOverlay(QWidget):
         return None
 
     def _track_pointer(self):
+        if not self._selection:
+            return
         source, gen, started, (ax, ay), monitor = self._selection
         now = time.monotonic()
         elapsed = now-started
@@ -1540,7 +1589,9 @@ class ScreenOverlay(QWidget):
             self._glow_finished = now
         for i, (l, t, r, b, *_) in enumerate(chain[:self._glow_index+1]):
             rect = self._line_rect((l/img.width, t/img.height, r/img.width, b/img.height))
-            self._glow.append((rect, 1 if i < self._glow_index else progress, anchor))
+            if i == len(self._glow_colors):
+                self._glow_colors.append(_glow_color(img, (l, t, r, b)))
+            self._glow.append((rect, 1 if i < self._glow_index else progress, anchor, self._glow_colors[i]))
         if len(self._prefetched) < len(self._glow):
             source = chain[len(self._prefetched)][4]
             self._prefetched.append(_prefetch_hold(gen, source))
@@ -1679,13 +1730,13 @@ class ScreenOverlay(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(ring, 2))
             p.drawEllipse(anchor, radius, radius)
-        for i, (rect, progress, anchor) in enumerate(self._glow):
-            self._paint_paragraph_glow(p, rect, progress, anchor)
+        for i, (rect, progress, anchor, color) in enumerate(self._glow):
+            self._paint_paragraph_glow(p, rect, progress, anchor, color)
             if i < len(self._prefetched) and not self._prefetched[i].done():
-                self._paint_activity(p, rect)
-        for rect, _, anchor in self._working_glow:
-            self._paint_paragraph_glow(p, rect, 1, anchor)
-            self._paint_activity(p, rect)
+                self._paint_activity(p, rect, color)
+        for rect, _, anchor, color in self._working_glow:
+            self._paint_paragraph_glow(p, rect, 1, anchor, color)
+            self._paint_activity(p, rect, color)
         # Paint the expanded background patches first so their edges cannot cover new text.
         for _, _, _, _, image, area, _ in self._cards:
             if image is not None:
@@ -1711,11 +1762,11 @@ class ScreenOverlay(QWidget):
                 p.restore()
 
     @staticmethod
-    def _paint_activity(painter, rect):
+    def _paint_activity(painter, rect, color):
         path = QPainterPath()
         path.addRoundedRect(QRectF(rect.adjusted(-6, -5, 6, 5)), 7, 7)
         period = max(1, path.length()/2.2)
-        pen = QPen(QColor(189, 255, 226, 220), 2.2)
+        pen = QPen(_with_alpha(color, 235), 2.2)
         pen.setDashPattern([period*.18, period*.82])
         pen.setDashOffset(-period*((time.monotonic()/1.15) % 1))
         painter.setBrush(Qt.NoBrush)
@@ -1723,7 +1774,7 @@ class ScreenOverlay(QWidget):
         painter.drawPath(path)
 
     @staticmethod
-    def _paint_paragraph_glow(painter, rect, progress, anchor):
+    def _paint_paragraph_glow(painter, rect, progress, anchor, color):
         bounds = QRectF(rect.adjusted(-4, -3, 4, 3))
         frame = QPainterPath()
         frame.addRoundedRect(bounds, 5, 5)
@@ -1736,20 +1787,20 @@ class ScreenOverlay(QWidget):
             dy = max(cy-bounds.top(), bounds.bottom()-cy)
             radius = 6+(math.hypot(dx, dy)+12)*progress*(2-progress)
             gradient = QRadialGradient(center, radius)
-            gradient.setColorAt(0, QColor(75, 232, 177, 54))
-            gradient.setColorAt(.68, QColor(75, 232, 177, 38))
-            gradient.setColorAt(.88, QColor(117, 250, 204, 103))
-            gradient.setColorAt(1, QColor(117, 250, 204, 0))
+            gradient.setColorAt(0, _with_alpha(color, 48))
+            gradient.setColorAt(.68, _with_alpha(color, 32))
+            gradient.setColorAt(.88, _with_alpha(color, 94))
+            gradient.setColorAt(1, _with_alpha(color, 0))
             painter.fillPath(frame, gradient)
             reveal = QPainterPath()
             reveal.addEllipse(center, radius*.88, radius*.88)
             painter.setClipPath(reveal, Qt.IntersectClip)
         else:
-            painter.fillPath(frame, QColor(75, 232, 177, 44))
+            painter.fillPath(frame, _with_alpha(color, 38))
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor(119, 242, 193, 49), 5))
+        painter.setPen(QPen(_with_alpha(color, 48), 5))
         painter.drawPath(frame)
-        painter.setPen(QPen(QColor(119, 242, 193, 181), 1.3))
+        painter.setPen(QPen(_with_alpha(color, 185), 1.3))
         painter.drawPath(frame)
         painter.restore()
 
@@ -1994,6 +2045,25 @@ def _autostart_get():
 
 # == Tray =====================================================================
 
+def _controller_button_icon(button):
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.transparent)
+    with QPainter(pixmap) as painter:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.scale(2, 2)
+        painter.setPen(QPen(QColor("#587672"), 1.25))
+        painter.setBrush(QColor("#15282A"))
+        painter.drawRoundedRect(QRectF(2, 4, 28, 24), 8, 8)
+        painter.setPen(Qt.NoPen)
+        for label, x, y in (("L4", 6, 8), ("L5", 6, 17), ("R4", 18, 8), ("R5", 18, 17)):
+            painter.setBrush(C_ACCENT if label == button else QColor("#5B7776"))
+            painter.drawRoundedRect(QRectF(x, y, 8, 6), 2.15, 2.15)
+        if button is None:
+            painter.setPen(QPen(QColor("#F4CC7B"), 2.2, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(5, 26), QPointF(27, 6))
+    return QIcon(pixmap)
+
+
 def _update_badge(icon):
     badged = QIcon()
     for size in (16, 24, 32, 64):
@@ -2048,7 +2118,8 @@ class Tray(QSystemTrayIcon):
         self._pad_menu = self._menu.addMenu("Steam Controller button")
         self._pad_group = QActionGroup(self._pad_menu)
         for label, name in [(n, n) for n in controllers.BUTTONS] + [("Off (native shortcuts)", None)]:
-            action = self._pad_menu.addAction(label)
+            action = self._pad_menu.addAction(_controller_button_icon(name), label)
+            action.setIconVisibleInMenu(True)
             action.setCheckable(True)
             action.setChecked(_settings["pad_button"] == name)
             action.triggered.connect(lambda _=False, n=name: _set_pad_button(n))
@@ -2190,8 +2261,7 @@ def main():
     _ms_listener = ms
     kb.daemon = ms.daemon = True; kb.start(); ms.start()
     if _IS_WIN:
-        controllers.Listener(lambda: _settings["pad_button"], bus.pad.emit, _log,
-                             bus.pad_select.emit).start()
+        controllers.Listener(lambda: _settings["pad_button"], _log, bus.pad_select.emit).start()
     _log("[main] listeners OK")
 
     if _IS_MAC and not _mac_accessibility_trusted():
