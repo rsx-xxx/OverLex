@@ -14,6 +14,7 @@ from collections import OrderedDict
 import urllib.request, urllib.parse, json as _json
 
 import controllers
+import typography
 import updates
 import mss
 from PIL import Image, ImageChops, ImageEnhance, ImageStat
@@ -608,23 +609,23 @@ def _group_blocks(rows):
     for l, t, r, b, text in sorted(lines, key=lambda line: (line[1], line[0])):
         height = b-t
         for block in blocks:
-            pl, pt, pr, pb = block[6][-1]
+            pl, pt, pr, pb, _ = block[6][-1]
             aligned = min(abs(l-pl), abs(r-pr), abs(l+r-pl-pr)/2) <= height
             if (aligned and -.2*height <= t-pb <= 1.1*height
                     and .7*(pb-pt) <= height <= 1.5*(pb-pt)
                     and min(r, pr) > max(l, pl)):
                 block[0], block[2], block[3] = min(l, block[0]), max(r, block[2]), max(b, block[3])
                 block[4] += " " + text
-                block[6].append((l, t, r, b))
+                block[6].append((l, t, r, b, text))
                 break
         else:
-            blocks.append([l, t, r, b, text, height, [(l, t, r, b)]])
+            blocks.append([l, t, r, b, text, height, [(l, t, r, b, text)]])
     return [tuple(block) for block in blocks]
 
 
 def _point_block(blocks, x, y):
     def distance(line):
-        l, t, r, b = line
+        l, t, r, b, _ = line
         return max(l-x, x-r, 0)**2 + max(t-y, y-b, 0)**2
 
     if blocks:
@@ -638,11 +639,15 @@ def _point_block(blocks, x, y):
 def _line_patch(img, bounds):
     """Interpolate the background from the strips bordering a source line."""
     l, t, r, b = bounds
+    # OCR boxes can end inside the antialiased edges of a glyph.
+    margin = min(4, max(1, (b-t)//8))
+    l, t, r, b = max(0, l-margin), max(0, t-margin), min(img.width, r+margin), min(img.height, b+margin)
+    area = l, t, r, b
     edges = Image.new("RGB", (r-l, 2))
     for row, y in enumerate((max(0, t-1), min(img.height-1, b))):
         edges.paste(img.crop((l, y, r, y+1)), (0, row))
     patch = edges.resize((r-l, b-t), Image.Resampling.BILINEAR, box=(0, .5, r-l, 1.5))
-    source = img.crop(bounds)
+    source = img.crop(area)
     red, green, blue = ImageChops.difference(source, patch).split()
     difference = ImageChops.lighter(ImageChops.lighter(red, green), blue)
     histogram = difference.histogram()
@@ -653,8 +658,11 @@ def _line_patch(img, bounds):
             break
     mask = difference.point([255 if value >= contrast else 0 for value in range(256)])
     if not mask.getbbox():
-        return patch, _sample_colors(source)[1]
-    return patch, tuple(ImageStat.Stat(source, mask).median)
+        return area, patch, _sample_colors(source)[1], None
+    floor = max(8, contrast//6)
+    ink = difference.point([min(255, max(0, (value-floor)*255//(contrast-floor)))
+                            for value in range(256)])
+    return area, patch, tuple(ImageStat.Stat(source, mask).median), ink
 
 def _worth_translating(text):
     # Skips FPS counters, ammo, button glyphs and text that is already Russian.
@@ -744,19 +752,27 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False):
         if gen != _gen: return
         cards = []
         for (_, _, _, _, source, _, lines), text in zip(blocks, translated):
+            if gen != _gen: return
             if not text or text == source:
                 continue
             patches = []
-            for l, t, r, b in lines:
+            samples = []
+            for l, t, r, b, original in lines:
                 bounds = (max(0, math.floor(l)), max(0, math.floor(t)),
                           min(img.width, math.ceil(r)), min(img.height, math.ceil(b)))
                 left, top, right, bottom = bounds
                 if left < right and top < bottom:
-                    patch, fg = _line_patch(img, bounds)
+                    (pl, pt, pr, pb), patch, fg, ink = _line_patch(img, bounds)
                     patches.append(((left/img.width, top/img.height, right/img.width, bottom/img.height),
-                                    patch, fg))
+                                    (pl/img.width, pt/img.height, pr/img.width, pb/img.height), patch, fg))
+                    if ink is not None and 4 <= len(original) <= 120:
+                        samples.append((original, ink))
             if patches:
-                cards.append((text, patches))
+                face = None
+                if samples:
+                    original, ink = max(samples, key=lambda sample: len(sample[0]))
+                    face = typography.match_font(original, ink)
+                cards.append((text, patches, face))
         if cards:
             bus.show_screen.emit(gen, cards)
         else:
@@ -1214,7 +1230,7 @@ class ScreenOverlay(QWidget):
         metrics = QFontMetrics(font)
         w, h = metrics.horizontalAdvance(text)+2*PAD_H, metrics.height()+2*PAD_V
         rect = QRect((self.width()-w)//2, self.height()-h-48, w, h)
-        self._display([(rect, font, text, _card_colors(None), None)], duration)
+        self._display([(rect, font, text, _card_colors(None), None, None)], duration)
 
     @staticmethod
     def _font(pixels):
@@ -1248,14 +1264,14 @@ class ScreenOverlay(QWidget):
 
     def _layout(self, items):
         cards = []
-        for text, patches in items:
-            rects = [self._line_rect(bounds) for bounds, _, _ in patches]
+        for text, patches, face in items:
+            rects = [self._line_rect(bounds) for bounds, _, _, _ in patches]
             anchors = ([rect.left() for rect in rects], [rect.center().x() for rect in rects],
                        [rect.right() for rect in rects])
             align = min(range(len(anchors)), key=lambda i: max(anchors[i])-min(anchors[i]))
             words = text.split()
             for size in range(max(1, min(rect.height() for rect in rects)), 0, -1):
-                font = self._font(size)
+                font = face.font(size) if face else self._font(size)
                 metrics = QFontMetrics(font)
                 lines = []
                 index = 0
@@ -1275,10 +1291,10 @@ class ScreenOverlay(QWidget):
                     break
             else:
                 continue
-            for rect, line, (_, patch, fg) in zip(rects, lines, patches):
+            for rect, line, (_, area, patch, fg) in zip(rects, lines, patches):
                 image = QImage(patch.tobytes(), patch.width, patch.height,
                                patch.width*3, QImage.Format_RGB888).copy()
-                cards.append((rect, font, line, (QColor(*fg), align), image))
+                cards.append((rect, font, line, (QColor(*fg), align), image, self._line_rect(area)))
         return cards
 
     def paintEvent(self, _):
@@ -1289,7 +1305,11 @@ class ScreenOverlay(QWidget):
             p.setBrush(QColor(32, 184, 173, 36))
             p.setPen(QPen(C_ACCENT, 2))
             p.drawRect(self._outline)
-        for rect, font, text, colors, image in self._cards:
+        # Paint the expanded background patches first so their edges cannot cover new text.
+        for _, _, _, _, image, area in self._cards:
+            if image is not None:
+                p.drawImage(area, image)
+        for rect, font, text, colors, image, _ in self._cards:
             p.setFont(font)
             if image is None:
                 background, foreground, _ = colors
@@ -1300,7 +1320,6 @@ class ScreenOverlay(QWidget):
             else:
                 p.save()
                 p.setClipRect(rect)
-                p.drawImage(rect, image)
                 foreground, align = colors
                 p.setPen(foreground)
                 ink = QFontMetrics(font).tightBoundingRect(text)

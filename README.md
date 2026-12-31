@@ -1,99 +1,67 @@
-# <img src="tools/assets/icon_master.png" width="44" align="center" alt=""> OverLex
+<p align="center">
+  <img src="tools/assets/icon_master.png" width="96" height="96" alt="OverLex logo">
+</p>
 
-Instant on-screen EN→RU translation. Point at a word, or drag over a sentence — works over
-games, browsers, any application, no copy-paste needed.
+<h1 align="center">OverLex</h1>
 
-## Windows selection and updates
+<p align="center"><strong>Translate the text on your screen from English to Russian.</strong><br>
+Point at a word, drag around a paragraph, or translate text in place while you play or read.</p>
 
-Hold Ctrl and press the middle mouse button. Drag to select text on a frozen
-image of the starting monitor. Release to translate or press Esc to cancel.
-The snapshot is taken on button-down. The click-through frozen view appears
-only when dragging. A single click leaves the foreground window uncovered.
-Esc cancels immediately. After 90 seconds without movement a stuck selection expires. OverLex blocks vertical and horizontal
-wheel input during selection and for 250 ms after release. Scrolling after
-that dismisses any translation and cancels pending results. Word lookup
-requires a hit within four screen pixels of a detected word. Both popups
-sample the local background and choose contrasting text. The underlying game or video keeps
-running. The snapshot stays in memory and OCR runs locally. Recognized text
-goes to Google Translate or MyMemory.
+<p align="center">
+  <a href="https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex-Setup.exe"><strong>Download for Windows</strong></a> ·
+  <a href="https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex.dmg"><strong>Download for macOS</strong></a> ·
+  <a href="https://github.com/rsx-xxx/OverLex/releases/latest">Release notes</a>
+</p>
 
-Windows installers built from stable tags (for example `v0.1.5`) check GitHub
-30 seconds after launch and daily while running. Use **Check for updates…**
-in the tray for a manual check. Rolling builds only check manually and offer
-the newest stable version, which may predate the rolling build.
+![Before and after showing an English game journal translated to Russian in the same layout, with a gold serif title and italic body](tools/assets/translation-preview.png)
 
-Publish a higher `vMAJOR.MINOR.PATCH` tag through the existing release workflow
-to distribute a patch. After confirmation, OverLex downloads the full
-`OverLex-Setup.exe`, checks its size and SHA-256 against GitHub's release
-metadata, and opens Setup for an in-place upgrade. This trusts the GitHub
-repository and release pipeline. The digest does not authenticate the publisher.
-Existing installations without the updater need one manual upgrade.
+*Original demo text and an OverLex render. In-place mode fits the translation into the source lines and picks a close font, weight, and slant from common installed fonts that support Cyrillic. Custom game fonts and textured backgrounds are approximated from screen pixels.*
 
-## Controllers
+## 🖱️ Quick start
 
-Point with a trackpad that moves the system cursor. On Windows with a Steam Controller (2026),
-use `L5` or choose another back button under **Steam Controller button** in the tray.
+| Platform | Translate a word | Translate a region |
+| --- | --- | --- |
+| Windows | `Ctrl` + middle-click | Hold `Ctrl` and drag with the middle mouse button, then release |
+| macOS | `Option` + click | Hold `Option` and drag with the left mouse button, then release |
 
-| Gesture | Translation |
-|---|---|
-| Point at a word and tap | Show the word's translation next to the cursor |
-| Point into a paragraph, hold briefly, then release | Translate the paragraph in place |
-| Hold and drag diagonally with the trackpad, then release | Translate text inside the outlined rectangle in place |
+Use `Esc` to cancel or dismiss the result. On macOS, `Ctrl` + `Option` + `Space` also translates the word under the cursor.
 
-If the trackpad controls the camera or a joystick, set its behavior to **As Mouse** in the
-Steam Input layout for the desktop or game. Use a free back button so the game can leave it
-unbound. Run games in borderless or windowed mode so the overlay is visible.
+## 🎮 Steam Controller and Steam Input
 
-For the original Steam Controller, Steam Deck, other Steam Input devices, and macOS, bind a
-button to hold `Ctrl+Alt+F8` (`Ctrl+Option+F8` on macOS) for the same pointing gestures.
-Add the three keys in order and hold them until the button is released. Use either a Steam Input
-binding or the native OverLex back button for that control.
+On Windows, the **2026 Steam Controller** uses **L5** by default. Change it under **Steam Controller button** in the OverLex tray menu.
 
-For whole-screen translation, bind `Ctrl+Alt+Home` (`Ctrl+Option+Home` on macOS) or tap
-**View + right stick click** on an Xbox-compatible controller. `Ctrl+Alt+End` or holding the Xbox
-chord reuses the last mouse selection if available. Whole-screen mode sends recognized English
-text from the active display to the translation service. OCR runs locally.
+| Back-button gesture | Result |
+| --- | --- |
+| Point at a word and tap | Show its translation near the cursor |
+| Point at a paragraph, hold briefly, then release | Translate the paragraph in place |
+| Hold and drag diagonally with the trackpad, then release | Translate the text inside the outline in place |
 
-## Download
+The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
 
-| Platform | Link |
-|---|---|
-| Windows 10/11 | [OverLex-Setup.exe](../../releases/latest) |
-| macOS 12+ (Apple Silicon) | [OverLex.dmg](../../releases/latest) |
+**Original Steam Controller, Steam Deck, and other Steam Input devices.** Bind one button to hold `Ctrl` + `Alt` + `F8` (`Ctrl` + `Option` + `F8` on macOS). Add the keys in that order and release them when the button is released. Use either the Steam Input binding or the native OverLex shortcut for that button.
 
-The installer isn't code-signed (that costs money this hobby project doesn't spend), so Windows
-SmartScreen and macOS Gatekeeper will warn on first run — click through (**More info → Run
-anyway** / **Open Anyway** in System Settings → Privacy & Security).
+**Whole screen.** Press `Ctrl` + `Alt` + `Home` (`Ctrl` + `Option` + `Home` on macOS) or tap **View + right stick click** on a Windows Xbox-compatible controller. Use `End` in place of `Home`, or hold the Xbox chord, to reuse the last mouse selection if available.
 
-## Usage
+## 📦 Install and update
 
-| Action | Result |
-|---|---|
-| **Windows:** `Ctrl` + Middle Click a word | Translate that word |
-| **macOS:** `Option` + Click a word | Translate that word |
-| **macOS:** `Ctrl` + `Option` + `Space` | Translate the word under the cursor, no click needed |
-| Same click, but **hold and drag** before releasing | Select a region — translates everything inside it as one sentence |
-| `Esc` while dragging | Cancel the selection |
-| Click the popup | Dismiss it |
-| Tray icon | Pause, launch-at-login, or quit |
+- **Windows 10/11.** Run [OverLex-Setup.exe](https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex-Setup.exe). If SmartScreen opens after downloading from GitHub Releases, select **More info → Run anyway**.
+- **macOS on Apple Silicon.** Open [OverLex.dmg](https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex.dmg) and drag OverLex into Applications. Grant OverLex permission in **System Settings → Privacy & Security → Accessibility**. If macOS blocks the first launch, use **Open Anyway** in **Privacy & Security**.
+- **Windows updates.** Stable builds check for new releases automatically. Use **Check for updates…** in the tray to check manually. OverLex verifies the installer's size and SHA-256 digest before opening it.
 
-If a translation ever just shows the original text back unchanged, check `overlex.log`
-(`%LOCALAPPDATA%\OverLex\` on Windows, `~/Library/Application Support/OverLex/` on macOS) — it
-logs exactly which translation attempt failed and why.
+## 🔒 OCR and translation
 
-## Building from source
+Screen captures stay in memory and OCR runs on the device. Recognized English text is sent to Google Translate or MyMemory. Whole-screen mode can include text from other windows on the active display.
+
+If the original text comes back unchanged, check `overlex.log` in `%LOCALAPPDATA%\OverLex\` on Windows or `~/Library/Application Support/OverLex/` on macOS.
+
+## 🛠️ Build from source
 
 ```bash
-pip install -r requirements.txt
-python overlex.py          # run
-build_win.bat               # or: bash build_mac.sh — produces the installer/DMG
+python -m pip install -r requirements.txt
+python overlex.py
+python -m unittest
 ```
 
-macOS needs Xcode Command Line Tools (`xcode-select --install`) and Accessibility permission
-(System Settings → Privacy & Security → Accessibility). Build/CI details, the Inno Setup script,
-and macOS notarization secrets are in `installer/`, `.github/workflows/release.yml`, and
-`build_mac.sh` respectively.
+On macOS, install the Xcode Command Line Tools with `xcode-select --install` for the OCR helper. Build with `build_win.bat` on Windows or `bash build_mac.sh` on macOS. The [release workflow](.github/workflows/release.yml) builds and publishes installers for versioned tags.
 
-## License
-
-Public domain — do whatever you want with it, no warranty. See [LICENSE](LICENSE) (Unlicense).
+[Unlicense](LICENSE) · Public domain

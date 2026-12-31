@@ -9,8 +9,9 @@ from unittest.mock import patch, Mock
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["PYNPUT_BACKEND"] = "dummy"
 import mss
+import typography
 import updates
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from PySide6.QtWidgets import QApplication
 
 with patch("platform.system", return_value="Windows"):
@@ -352,6 +353,33 @@ class Tests(unittest.TestCase):
                 self.assertEqual(overlay._cards[0][4].pixelColor(10, 8).getRgb()[:3], bg)
                 overlay.grab()
                 overlay.clear()
+
+    def test_font_match_recognizes_serif_italic_and_monospace(self):
+        from pathlib import Path
+        from PySide6.QtGui import QFontDatabase
+
+        if os.name == "nt":
+            fonts = Path(os.environ["WINDIR"]) / "Fonts"
+            cases = (("timesi.ttf", "Times New Roman", True), ("cour.ttf", "Courier New", False))
+            for name in ("times.ttf", "timesi.ttf", "cour.ttf"):
+                font_id = QFontDatabase.addApplicationFont(str(fonts / name))
+                self.assertGreaterEqual(font_id, 0)
+                self.addCleanup(QFontDatabase.removeApplicationFont, font_id)
+        else:
+            fonts = Path("/System/Library/Fonts/Supplemental")
+            cases = (("Times New Roman Italic.ttf", "Times New Roman", True),
+                     ("Courier New.ttf", "Courier New", False))
+        text = "Open the blue door beside the stairs"
+        for filename, family, italic in cases:
+            with self.subTest(family=family):
+                font = ImageFont.truetype(str(fonts / filename), 34)
+                img = Image.new("RGB", (1000, 75), "#192741")
+                ImageDraw.Draw(img).text((8, 8), text, font=font, fill="#efbd76")
+                _, _, _, ink = app._line_patch(img, (0, 0, img.width, img.height))
+                face = typography.match_font(text, ink)
+                self.assertIsNotNone(face)
+                self.assertEqual((face.family, face.italic), (family, italic))
+        self.assertIsNone(typography.match_font(text, Image.new("L", (100, 20))))
 
     def test_blocks(self):
         def word(x, y, w, text):
