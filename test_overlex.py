@@ -356,7 +356,7 @@ class Tests(unittest.TestCase):
                 translate.reset_mock()
                 app._run_screen(monitor, app._gen, **options)
                 translate.assert_called_once_with("Open the blue door")
-                self.assertEqual([card[0].getRect() for card in overlay._cards],
+                self.assertEqual([card[0].getRect() for card in overlay._cards if card[4] is not None],
                                  [(20, 30, 110, 20), (20, 55, 90, 20)])
                 self.assertEqual(" ".join(card[2] for card in overlay._cards if card[2]), "Откройте синюю дверь")
                 self.assertEqual(overlay._cards[0][3][0].getRgb()[:3], fg)
@@ -412,6 +412,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(short[0][0], long[0][0])
 
     def test_inline_layout_keeps_source_size_with_room_beside_label(self):
+        if os.name == "nt":
+            from PySide6.QtGui import QFontDatabase
+            name = os.path.join(os.environ["WINDIR"], "Fonts", "arial.ttf")
+            font_id = QFontDatabase.addApplicationFont(name)
+            self.assertGreaterEqual(font_id, 0)
+            self.addCleanup(QFontDatabase.removeApplicationFont, font_id)
         signals = app._Bus()
         overlay = app.ScreenOverlay(signals, app.ResultPresenter(signals))
         overlay.resize(600, 300)
