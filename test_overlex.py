@@ -532,6 +532,11 @@ class Tests(unittest.TestCase):
         self.assertEqual([len(b[6]) for b in app._group_blocks(separated, selection=True)], [2, 1])
 
     def test_focused_dialogue_borrows_clear_width_before_border(self):
+        if os.name == "nt":
+            from PySide6.QtGui import QFontDatabase
+            font_id = QFontDatabase.addApplicationFont(os.path.join(os.environ["WINDIR"], "Fonts", "arial.ttf"))
+            self.assertGreaterEqual(font_id, 0)
+            self.addCleanup(QFontDatabase.removeApplicationFont, font_id)
         img = Image.new("RGB", (680, 200), "#182c45")
         # A narrow divider is a barrier even with identical background on either side.
         draw = ImageDraw.Draw(img)
