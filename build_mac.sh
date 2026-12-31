@@ -78,6 +78,7 @@ done
 iconutil -c icns "$ICONSET" -o build/icon.icns
 
 OVERLEX_VERSION="${OVERLEX_VERSION:-0.0.0}"
+printf '%s\n' "$OVERLEX_VERSION" > build/channel.txt
 OVERLEX_VERSION="${OVERLEX_VERSION#v}"
 
 "$PYTHON_BIN" -m PyInstaller --onedir --noconsole --name OverLex --noconfirm \
@@ -85,6 +86,7 @@ OVERLEX_VERSION="${OVERLEX_VERSION#v}"
   --collect-all PIL --collect-all mss \
   --collect-all pynput \
   --add-binary "build/_ocr_helper_bin:." \
+  --add-data "build/channel.txt:." \
   --hidden-import pynput.keyboard._darwin \
   --hidden-import pynput.mouse._darwin \
   --hidden-import tools.gen_icon \

@@ -33,10 +33,11 @@ On Windows, the **2026 Steam Controller** uses **L5** by default. Change it unde
 | Back-button gesture | Result |
 | --- | --- |
 | Point at a word and tap | Show its translation near the cursor |
-| Point at a paragraph, hold until the cursor pulses, then release | Translate the paragraph in place |
+| Point at a paragraph, hold until it glows, then release | Translate the highlighted paragraph in place |
+| Keep holding after the glow fills | After a short pause, add the next nearby paragraph in the same column |
 | Hold and drag diagonally with the trackpad, then release | Translate the text inside the outline in place |
 
-The cursor pulse appears after about half a second and confirms the hold before release. The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
+The cursor pulses after about half a second while OCR finds the paragraph. Each paragraph pauses for just over a second after its glow fills. Release as soon as the last paragraph you want starts to glow. The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
 
 **Original Steam Controller, Steam Deck, and other Steam Input devices.** Bind one button to hold `Ctrl` + `Alt` + `F8` (`Ctrl` + `Option` + `F8` on macOS). Add the keys in that order and release them when the button is released. Use either the Steam Input binding or the native OverLex shortcut for that button.
 
@@ -46,7 +47,7 @@ The cursor pulse appears after about half a second and confirms the hold before 
 
 - **Windows 10/11.** Run [OverLex-Setup.exe](https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex-Setup.exe). If SmartScreen opens after downloading from GitHub Releases, select **More info → Run anyway**.
 - **macOS on Apple Silicon.** Open [OverLex.dmg](https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex.dmg) and drag OverLex into Applications. Grant OverLex permission in **System Settings → Privacy & Security → Accessibility**. If macOS blocks the first launch, use **Open Anyway** in **Privacy & Security**.
-- **Windows updates.** Stable builds check for new releases automatically. Use **Check for updates…** in the tray to check manually. OverLex verifies the installer's size and SHA-256 digest before opening it.
+- **Updates.** Stable builds on Windows and macOS offer newer releases at startup. The tray or menu bar icon keeps an update badge if you defer. Open **Update available…** to return to the offer. OverLex verifies the download's size and SHA-256 digest before opening it.
 
 ## 🔒 OCR and translation
 

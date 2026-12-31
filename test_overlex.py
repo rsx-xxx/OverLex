@@ -310,6 +310,8 @@ class Tests(unittest.TestCase):
                 clock.return_value += duration
                 pointer.return_value = cursor
                 overlay._track_pointer()
+                if overlay._preview_phase == "loading":
+                    signals.pad_preview.emit(app._gen, None)
                 pulsing = app.controllers.HOLD_S <= duration < app.controllers.HOLD_S+app.HOLD_PULSE_S
                 self.assertEqual(overlay._pulse is not None, pulsing)
                 self.assertEqual(overlay.isVisible(), area is not None or pulsing)
@@ -331,6 +333,78 @@ class Tests(unittest.TestCase):
             signals.pad_select.emit("release", b"pad")
             worker.assert_not_called()
             self.assertFalse(overlay._track.isActive())
+
+    def test_hold_glow_dwells_then_releases_only_visible_paragraphs(self):
+        def row(x, y, text):
+            return [(x, y), (x+170, y), (x+170, y+18), (x, y+18)], text, 1
+
+        rows = [row(25, 40, "Open the gate"), row(25, 83, "Follow the trail"),
+                row(25, 129, "Enter the tower"), row(300, 83, "Other column"),
+                row(25, 260, "Other section")]
+        image = Image.new("RGB", (800, 600), "#172234")
+        blocks = app._paragraph_chain(app._group_blocks(rows), 40, 45)
+        self.assertEqual([block[4] for block in blocks],
+                         ["Open the gate", "Follow the trail", "Enter the tower"])
+        preview = image, app._screen_boxes(rows), blocks
+        signals = app._Bus()
+        overlay = app.ScreenOverlay(signals, app.ResultPresenter(signals))
+        monitor = dict(left=0, top=0, width=800, height=600)
+        with patch.object(app, "bus", signals), patch.object(app, "_current_xy", return_value=(40, 45)), \
+                patch.object(app, "_active_monitor", return_value=monitor), \
+                patch.object(app, "_exclude_from_capture"), patch.object(app.time, "monotonic") as clock, \
+                patch.object(app.threading, "Thread") as worker:
+            clock.return_value = 10
+            signals.pad_select.emit("press", b"pad")
+            clock.return_value = 10.3
+            overlay._track_pointer()
+            self.assertIs(worker.call_args.kwargs["target"], app._scan_pad_hold)
+            signals.pad_preview.emit(app._gen, preview)
+            self.assertFalse(overlay._glow)
+            clock.return_value = 10.5
+            overlay._track_pointer()
+            self.assertEqual(len(overlay._glow), 1)
+
+            clock.return_value = 10.68
+            overlay._track_pointer()
+            rect, progress = overlay._glow[0]
+            self.assertGreater(progress, 0)
+            self.assertLess(progress, 1)
+            rendered = overlay.grab().toImage()
+            scale = rendered.devicePixelRatio()
+            x = round(rect.center().x()*scale)
+            self.assertGreater(rendered.pixelColor(x, round((rect.top()+4)*scale)).alpha(), 0)
+            self.assertEqual(rendered.pixelColor(x, round((rect.bottom()-3)*scale)).alpha(), 0)
+
+            clock.return_value = 11
+            overlay._track_pointer()
+            self.assertEqual(overlay._glow[0][1], 1)
+            clock.return_value = 12
+            overlay._track_pointer()
+            self.assertEqual(len(overlay._glow), 1)
+            clock.return_value = 12.15
+            overlay._track_pointer()
+            self.assertEqual(len(overlay._glow), 2)
+            signals.pad_select.emit("release", b"pad")
+            args, kwargs = worker.call_args.kwargs["args"], worker.call_args.kwargs["kwargs"]
+            self.assertEqual(kwargs["count"], 2)
+            self.assertFalse(overlay._glow)
+            with patch.object(app, "_capture_monitor") as capture, patch.object(app, "_ocr") as ocr, \
+                    patch.object(app, "_tr", return_value="Откройте ворота\nИдите по тропе") as translate:
+                app._run_screen(*args, **kwargs)
+                translate.assert_called_once_with("Open the gate\nFollow the trail")
+                capture.assert_not_called()
+                ocr.assert_not_called()
+
+            clock.return_value = 20
+            signals.pad_select.emit("press", b"pad")
+            clock.return_value = 20.5
+            overlay._track_pointer()
+            signals.pad_select.emit("release", b"pad")
+            self.assertIs(worker.call_args.kwargs["target"], app._scan_pad_hold)
+            signals.pad_preview.emit(app._gen, preview)
+            self.assertEqual(worker.call_args.kwargs["kwargs"]["count"], 1)
+            self.assertFalse(overlay._glow)
+            overlay.clear()
 
     def test_inline_selection_preserves_bounds_and_colors(self):
         def line(l, t, r, b, text):
@@ -524,9 +598,43 @@ class Tests(unittest.TestCase):
         offer = updates.select([dict(entry, tag_name="latest"), entry], "v1.2.9")
         self.assertIsNone(updates.select([entry], "v1.2.10"))
         self.assertIsNone(updates.select([dict(entry, prerelease=True)], "v1.2.9"))
+        dmg = dict(asset, name=updates.MAC_NAME, browser_download_url=url.replace(updates.NAME, updates.MAC_NAME))
+        mac_offer = updates.select([dict(entry, assets=[asset, dmg])], "v1.2.9", updates.MAC_NAME)
         with tempfile.TemporaryDirectory() as folder, patch("tempfile.tempdir", folder):
             with patch("updates.urlopen", return_value=io.BytesIO(b"abc")):
                 self.assertEqual(updates.download(offer).read_bytes(), b"abc")
+            with patch("updates.urlopen", return_value=io.BytesIO(b"abc")):
+                self.assertEqual(updates.download(mac_offer).name, updates.MAC_NAME)
             with patch("updates.urlopen", return_value=io.BytesIO(b"xyz")):
                 with self.assertRaises(ValueError):
                     updates.download(offer)
+
+    def test_startup_update_offer_keeps_badge_when_deferred(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        with patch.object(app, "_autostart_get", return_value=False):
+            tray = app.Tray(app._make_icon(), qt)
+        self.addCleanup(tray.hide)
+        with patch.object(updates, "version", return_value=(1, 0, 0)):
+            tray._setup_updates()
+        self.addCleanup(tray._daily.stop)
+        self.assertTrue(tray._startup.isActive())
+        tray._startup.stop()
+        with patch.object(tray, "_update") as check:
+            tray._startup.timeout.emit()
+            check.assert_called_once_with("startup")
+
+        base = tray.icon().cacheKey()
+        offer = ("v1.0.1", "test", 3, "test")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as prompt:
+            tray._update_done("offer", offer, "startup")
+            prompt.assert_called_once()
+            self.assertIn(offer[0], tray.toolTip())
+            self.assertIn("Update available", tray._check.text())
+            self.assertNotEqual(tray.icon().cacheKey(), base)
+            tray._update_done("offer", offer, "background")
+            self.assertEqual(prompt.call_count, 1)
+            tray._check.trigger()
+            self.assertEqual(prompt.call_count, 2)
+            tray._update_done("offer", None, "background")
+            self.assertEqual(tray.icon().cacheKey(), base)

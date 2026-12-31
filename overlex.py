@@ -250,10 +250,10 @@ _log("[OverLex] OCR ready")
 
 from PySide6.QtWidgets import (QApplication, QWidget,
                              QSystemTrayIcon, QMenu)
-from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QPointF, QRect
+from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QPointF, QRect, QRectF, QUrl
 from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
                              QFontMetrics, QFontMetricsF, QIcon, QImage, QPixmap,
-                             QAction)
+                             QAction, QDesktopServices, QLinearGradient)
 
 class _Bus(QObject):
     show       = Signal(int, int, int, str, object)
@@ -267,6 +267,7 @@ class _Bus(QObject):
     sel_cancel = Signal()
     pad = Signal(str)
     pad_select = Signal(str, object)
+    pad_preview = Signal(int, object)
     show_screen = Signal(int, object)
     scan_done = Signal(int, str)
 bus = _Bus()
@@ -586,7 +587,7 @@ def _group_text(rows):
         " ".join(w[3] for w in sorted(ln, key=lambda w: w[2]))
         for ln in lines)
 
-def _group_blocks(rows):
+def _group_blocks(rows, selection=False):
     """Cluster OCR boxes from a whole screen into paragraphs.
     Keep the source line rectangles inside each paragraph."""
     boxes = []
@@ -609,9 +610,11 @@ def _group_blocks(rows):
     for l, t, r, b, text in sorted(lines, key=lambda line: (line[1], line[0])):
         height = b-t
         for block in blocks:
-            pl, pt, pr, pb, _ = block[6][-1]
+            pl, pt, pr, pb, previous = block[6][-1]
             aligned = min(abs(l-pl), abs(r-pr), abs(l+r-pl-pr)/2) <= height
-            if (aligned and -.2*height <= t-pb <= 1.1*height
+            # Text at a sentence ending followed by wider vertical spacing often starts a new paragraph.
+            gap = (.6 if previous.endswith((".", "!", "?", "…")) else .78) if selection else 1.1
+            if (aligned and -.2*height <= t-pb <= gap*height
                     and .7*(pb-pt) <= height <= 1.5*(pb-pt)
                     and min(r, pr) > max(l, pl)):
                 block[0], block[2], block[3] = min(l, block[0]), max(r, block[2]), max(b, block[3])
@@ -634,6 +637,23 @@ def _point_block(blocks, x, y):
         if min(map(distance, nearest[6])) <= max(6, nearest[5]/2)**2:
             return [nearest]
     return []
+
+
+def _paragraph_chain(blocks, x, y):
+    chain = _point_block(blocks, x, y)
+    if not chain:
+        return chain
+    # Follow nearby, similarly sized text in the same column. Stop at a section break.
+    for block in blocks:
+        l, t, r, b, _, h, _ = chain[-1]
+        nl, nt, nr, _, _, nh, _ = block
+        gap = nt-b
+        overlap = min(r, nr)-max(l, nl)
+        alignment = min(abs(l-nl), abs(r-nr), abs(l+r-nl-nr)/2)
+        if (nt > t and -.15*h <= gap <= 3*h and .7*h <= nh <= 1.45*h
+                and alignment <= 1.4*h and overlap >= .55*min(r-l, nr-nl)):
+            chain.append(block)
+    return chain
 
 
 def _line_space(bounds, boxes, width, height):
@@ -753,47 +773,87 @@ def _active_monitor(point=None):
     return next((m for m in monitors if m["left"] <= x < m["left"]+m["width"]
                  and m["top"] <= y < m["top"]+m["height"]), monitors[0])
 
-def _run_screen(monitor, gen, point=None, selection=None, word=False):
+def _capture_monitor(monitor):
+    with mss.MSS() as sct:
+        raw = sct.grab(monitor)
+        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+
+def _recognize_screen(img):
+    if max(img.size) <= 4096:
+        return _ocr(img)
+    scan = img.copy()
+    scan.thumbnail((4096, 4096))
+    sx, sy = img.width/scan.width, img.height/scan.height
+    return [([(x*sx, y*sy) for x, y in box], text, score) for box, text, score in _ocr(scan)]
+
+
+def _screen_boxes(rows):
+    boxes = []
+    for box, text, _ in rows:
+        if text.strip():
+            x, y, w, h = _rect(box)
+            boxes.append((x, y, x+w, y+h))
+    return boxes
+
+
+def _capture_point(monitor, img, point):
+    x, y = point
+    return ((x-monitor["left"])*img.width/monitor["width"],
+            (y-monitor["top"])*img.height/monitor["height"])
+
+
+def _scan_pad_hold(monitor, point, gen):
+    preview = None
+    try:
+        if gen != _gen: return
+        img = _capture_monitor(monitor)
+        rows = _recognize_screen(img)
+        if gen != _gen: return
+        blocks = [b for b in _group_blocks(rows, selection=True) if _worth_translating(b[4])]
+        chain = _paragraph_chain(blocks, *_capture_point(monitor, img, point))
+        preview = (img, _screen_boxes(rows), chain)
+    except Exception as exc:
+        _log(f"[pad preview] gen={gen} {exc}")
+    if gen == _gen:
+        bus.pad_preview.emit(gen, preview)
+
+
+def _run_screen(monitor, gen, point=None, selection=None, word=False, preview=None, count=1):
     message = "Текст не найден"
     try:
-        time.sleep(0.08)  # let a dismissed popup leave the screen
         if gen != _gen: return
-        with mss.MSS() as sct:
-            raw = sct.grab(monitor)
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        ox, oy = monitor["left"], monitor["top"]
-        if word:
-            x, y = point
-            l, t = x-CAPTURE_W//2, y-CAPTURE_H//2
-            crop = img.crop((l-ox, t-oy, l-ox+CAPTURE_W, t-oy+CAPTURE_H))
-            _run(x, y, gen, (crop, l, t))
-            return
-        scan = img
-        if max(img.size) > 4096:
-            scan = img.copy()
-            scan.thumbnail((4096, 4096))
-        rows = _ocr(scan)
-        if scan is not img:
-            sx, sy = img.width/scan.width, img.height/scan.height
-            rows = [([(x*sx, y*sy) for x, y in box], text, score) for box, text, score in rows]
-        all_boxes = []
-        for box, text, _ in rows:
-            if text.strip():
-                x, y, w, h = _rect(box)
-                all_boxes.append((x, y, x+w, y+h))
-        if selection is not None:
-            l, t, r, b = selection
-            selected = []
-            for row in rows:
-                x, y, w, h = _rect(row[0])
-                if l <= ox+x+w/2 <= r and t <= oy+y+h/2 <= b:
-                    selected.append(row)
-            rows = selected
-        blocks = [b for b in _group_blocks(rows) if _worth_translating(b[4])]
-        if point is not None:
-            blocks = _point_block(blocks, point[0]-ox, point[1]-oy)
-        blocks = sorted(blocks, key=lambda b: (b[2]-b[0])*(b[3]-b[1]), reverse=True)[:MAX_BLOCKS]
-        blocks.sort(key=lambda b: (b[1], b[0]))
+        if preview is not None:
+            img, all_boxes, chain = preview
+            blocks = chain[:count]
+        else:
+            time.sleep(0.08)  # let a dismissed popup leave the screen
+            if gen != _gen: return
+            img = _capture_monitor(monitor)
+            ox, oy = monitor["left"], monitor["top"]
+            if word:
+                x, y = point
+                l, t = x-CAPTURE_W//2, y-CAPTURE_H//2
+                crop = img.crop((l-ox, t-oy, l-ox+CAPTURE_W, t-oy+CAPTURE_H))
+                _run(x, y, gen, (crop, l, t))
+                return
+            rows = _recognize_screen(img)
+            all_boxes = _screen_boxes(rows)
+            if selection is not None:
+                l, t, r, b = selection
+                l, t = _capture_point(monitor, img, (l, t))
+                r, b = _capture_point(monitor, img, (r, b))
+                selected = []
+                for row in rows:
+                    x, y, w, h = _rect(row[0])
+                    if l <= x+w/2 <= r and t <= y+h/2 <= b:
+                        selected.append(row)
+                rows = selected
+            blocks = [b for b in _group_blocks(rows, selection=point is not None) if _worth_translating(b[4])]
+            if point is not None:
+                blocks = _point_block(blocks, *_capture_point(monitor, img, point))
+            blocks = sorted(blocks, key=lambda b: (b[2]-b[0])*(b[3]-b[1]), reverse=True)[:MAX_BLOCKS]
+            blocks.sort(key=lambda b: (b[1], b[0]))
         _log(f"[screen] gen={gen} blocks={len(blocks)}")
         if gen != _gen or not blocks: return
         translated = _tr_many([b[4] for b in blocks])
@@ -1159,6 +1219,9 @@ class ResultPresenter(QObject):
 
 SCREEN_MS = 30000
 HOLD_PULSE_S = .24
+HOLD_SCAN_S = .22
+GLOW_FILL_S = .38
+GLOW_DWELL_S = 1.10
 
 class ScreenOverlay(QWidget):
     """Click-through layer with every translation drawn over its source text."""
@@ -1180,8 +1243,16 @@ class ScreenOverlay(QWidget):
         self._selection = None
         self._outline = QRect()
         self._pulse = None
+        self._preview = None
+        self._preview_phase = "idle"
+        self._after_release = None
+        self._glow_started = None
+        self._glow_finished = None
+        self._glow_index = 0
+        self._glow = []
         signals.pad.connect(self.action)
         signals.pad_select.connect(self.select)
+        signals.pad_preview.connect(self._preview_ready)
         signals.hide_now.connect(self.clear)
         signals.show_block.connect(self._popup_shown)
         signals.show_screen.connect(self.present)
@@ -1193,13 +1264,21 @@ class ScreenOverlay(QWidget):
         self._selection = None
         self._outline = QRect()
         self._pulse = None
+        self._preview = None
+        self._preview_phase = "idle"
+        self._after_release = None
+        self._glow_started = None
+        self._glow_finished = None
+        self._glow_index = 0
+        self._glow = []
         self._pending = None
         self._cards = []
         self.hide()
 
-    def _popup_shown(self, *_):
+    def _popup_shown(self, gen, *_):
         # A bound method, not a lambda: a lambda would run on the worker thread.
-        self.clear()
+        if gen == _gen:
+            self.clear()
 
     def action(self, kind):
         if _tray_ref and not _tray_ref.enabled: return
@@ -1245,15 +1324,40 @@ class ScreenOverlay(QWidget):
             return
         _, gen, started, point, monitor = self._selection
         area = self._drag_bounds()
+        word = area is None and time.monotonic()-started < controllers.HOLD_S
+        is_hold = area is None and not word
+        preview, loading = self._preview, self._preview_phase == "loading"
+        count = max(1, len(self._glow))
         self.clear()
         if event != "release" or gen != _gen:
             return
-        word = area is None and time.monotonic()-started < controllers.HOLD_S
         if not word:
             self._pending = gen
+        if is_hold and loading:
+            self._after_release = (gen, point, monitor)
+            return
+        self._release_scan(monitor, gen, point, area, word, preview if is_hold else None, count)
+
+    @staticmethod
+    def _release_scan(monitor, gen, point, area=None, word=False, preview=None, count=1):
+        options = {"preview": preview, "count": count} if preview is not None else {}
         threading.Thread(target=_run_screen,
                          args=(monitor, gen, point if area is None else None, area, word),
+                         kwargs=options,
                          daemon=True).start()
+
+    def _preview_ready(self, gen, preview):
+        if gen != _gen:
+            return
+        if self._after_release and self._after_release[0] == gen:
+            _, point, monitor = self._after_release
+            self._after_release = None
+            # The hold was released before the first glow, so use the anchor only.
+            self._release_scan(monitor, gen, point, preview=preview)
+        elif self._selection and self._selection[1] == gen:
+            self._preview = preview
+            self._preview_phase = "ready"
+            self._track_pointer()
 
     def _drag_bounds(self):
         _, _, _, (ax, ay), monitor = self._selection
@@ -1266,7 +1370,8 @@ class ScreenOverlay(QWidget):
 
     def _track_pointer(self):
         _, gen, started, (ax, ay), monitor = self._selection
-        elapsed = time.monotonic()-started
+        now = time.monotonic()
+        elapsed = now-started
         if gen != _gen or elapsed > 90:
             self.clear()
             return
@@ -1277,18 +1382,45 @@ class ScreenOverlay(QWidget):
         if area is not None:
             l, t, r, b = area
             self._outline = self._line_rect(((l-x)/w, (t-y)/h, (r-x)/w, (b-y)/h))
+        elif self._preview_phase == "idle" and elapsed >= HOLD_SCAN_S:
+            self._preview_phase = "loading"
+            threading.Thread(target=_scan_pad_hold, args=(monitor, (ax, ay), gen), daemon=True).start()
+        self._glow = []
+        if area is not None:
+            self._glow_started = None
+            self._glow_finished = None
+            self._glow_index = 0
+        elif elapsed >= controllers.HOLD_S and self._preview is not None:
+            self._track_glow(now)
         progress = (elapsed-controllers.HOLD_S)/HOLD_PULSE_S
         self._pulse = None
         if 0 <= progress < 1:
             anchor = QPointF((ax-x)*self.width()/w, (ay-y)*self.height()/h)
             self._pulse = (anchor, progress)
-        if area is None and self._pulse is None:
+        if area is None and self._pulse is None and not self._glow:
             self.hide()
             return
         if not self.isVisible():
             self.show()
             _exclude_from_capture(self)
         self.update()
+
+    def _track_glow(self, now):
+        img, _, chain = self._preview
+        if not chain:
+            return
+        if self._glow_started is None:
+            self._glow_started = now
+        if (self._glow_finished is not None and now-self._glow_finished >= GLOW_DWELL_S
+                and self._glow_index+1 < len(chain)):
+            self._glow_index += 1
+            self._glow_started, self._glow_finished = now, None
+        progress = min(1, (now-self._glow_started)/GLOW_FILL_S)
+        if progress >= 1 and self._glow_finished is None:
+            self._glow_finished = now
+        for i, (l, t, r, b, *_) in enumerate(chain[:self._glow_index+1]):
+            rect = self._line_rect((l/img.width, t/img.height, r/img.width, b/img.height))
+            self._glow.append((rect, 1 if i < self._glow_index else progress))
 
     def _notice(self, text, duration):
         font = self._font(20)
@@ -1398,6 +1530,8 @@ class ScreenOverlay(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(ring, 2))
             p.drawEllipse(anchor, radius, radius)
+        for rect, progress in self._glow:
+            self._paint_paragraph_glow(p, rect, progress)
         # Paint the expanded background patches first so their edges cannot cover new text.
         for _, _, _, _, image, area, _ in self._cards:
             if image is not None:
@@ -1421,6 +1555,30 @@ class ScreenOverlay(QWidget):
                 y = min(max(y, room.top()), room.top()+room.height()-ink.height())
                 p.drawText(QPointF(x-ink.left(), y-ink.top()), text)
                 p.restore()
+
+    @staticmethod
+    def _paint_paragraph_glow(painter, rect, progress):
+        bounds = QRectF(rect.adjusted(-4, -3, 4, 3))
+        frame = QPainterPath()
+        frame.addRoundedRect(bounds, 5, 5)
+        painter.save()
+        painter.setClipPath(frame)
+        if progress > 0:
+            filled = QRectF(bounds)
+            filled.setHeight(bounds.height()*progress)
+            if progress < 1:
+                gradient = QLinearGradient(filled.left(), filled.top(), filled.left(), filled.bottom())
+                gradient.setColorAt(0, QColor(75, 232, 177, 31))
+                gradient.setColorAt(1, QColor(117, 250, 204, 95))
+                painter.fillRect(filled, gradient)
+            else:
+                painter.fillRect(filled, QColor(75, 232, 177, 44))
+        painter.restore()
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(119, 242, 193, 49), 5))
+        painter.drawPath(frame)
+        painter.setPen(QPen(QColor(119, 242, 193, 181), 1.3))
+        painter.drawPath(frame)
 
 # == Region selector ==========================================================
 
@@ -1663,6 +1821,24 @@ def _autostart_get():
 
 # == Tray =====================================================================
 
+def _update_badge(icon):
+    badged = QIcon()
+    for size in (16, 24, 32, 64):
+        pixmap = icon.pixmap(size, size)
+        edge = pixmap.width()/pixmap.devicePixelRatio()
+        with QPainter(pixmap) as painter:
+            painter.setRenderHint(QPainter.Antialiasing)
+            center = QPointF(edge*.75, edge*.75)
+            painter.setPen(QPen(QColor("#142133"), edge*.06))
+            painter.setBrush(QColor("#FFC567"))
+            painter.drawEllipse(center, edge*.21, edge*.21)
+            painter.drawLine(QPointF(edge*.75, edge*.86), QPointF(edge*.75, edge*.65))
+            painter.drawLine(QPointF(edge*.65, edge*.75), QPointF(edge*.75, edge*.65))
+            painter.drawLine(QPointF(edge*.75, edge*.65), QPointF(edge*.85, edge*.75))
+        badged.addPixmap(pixmap)
+    return badged
+
+
 class Tray(QSystemTrayIcon):
     def __init__(self, icon, app):
         super().__init__(icon); self._app=app; self._enabled=True
@@ -1683,7 +1859,7 @@ class Tray(QSystemTrayIcon):
 
         if _IS_WIN:
             self._setup_controller()
-        if _IS_WIN and getattr(sys, "frozen", False):
+        if getattr(sys, "frozen", False):
             self._setup_updates()
         self._a_quit = QAction("Quit")
         self._a_quit.triggered.connect(self._do_quit)
@@ -1706,20 +1882,55 @@ class Tray(QSystemTrayIcon):
             self._pad_group.addAction(action)
         self._menu.addSeparator()
 
-    updated = Signal(str, object, bool)
+    updated = Signal(str, object, str)
 
     def _setup_updates(self):
-        self._version = Path(__file__).with_name("channel.txt").read_text().strip()
+        channel = Path(__file__).with_name("channel.txt")
+        self._version = channel.read_text().strip() if channel.is_file() else "dev"
+        self._update_offer = None
+        self._update_base_icon = self.icon()
+        self._update_tip = self.toolTip()
         self._check = self._menu.addAction("Check for updates…")
-        self._check.triggered.connect(lambda: self._update(True))
+        self._check.triggered.connect(self._update_clicked)
         self.updated.connect(self._update_done)
         if updates.version(self._version):
             self._daily = QTimer(self)
-            self._daily.timeout.connect(lambda: self._update(False))
+            self._daily.timeout.connect(lambda: self._update("background"))
             self._daily.start(86400000)
-            QTimer.singleShot(30000, lambda: self._update(False))
+            self._startup = QTimer(self)
+            self._startup.setSingleShot(True)
+            self._startup.timeout.connect(lambda: self._update("startup"))
+            self._startup.start(1000)
 
-    def _update(self, manual, offer=None):
+    def _update_clicked(self):
+        if self._update_offer:
+            self._confirm_update(self._update_offer)
+        else:
+            self._update("manual")
+
+    def _set_update_offer(self, offer):
+        if offer == self._update_offer:
+            return
+        self._update_offer = offer
+        label = f"Update available ({offer[0]})" if offer else "Check for updates"
+        self._check.setText(f"{label}…")
+        self.setToolTip(f"OverLex — {label}" if offer else self._update_tip)
+        self.setIcon(_update_badge(self._update_base_icon) if offer else self._update_base_icon)
+
+    def _confirm_update(self, offer):
+        from PySide6.QtWidgets import QMessageBox
+        self._check.setEnabled(False)
+        details = ("Setup may close OverLex and will request administrator access."
+                   if _IS_WIN else "Then quit OverLex and replace it from the disk image in Applications.")
+        reply = QMessageBox.question(
+            None, "OverLex update available",
+            f"Download OverLex {offer[0]} from GitHub?\n\n{details}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        self._check.setEnabled(True)
+        if reply == QMessageBox.Yes:
+            self._update("manual", offer)
+
+    def _update(self, reason, offer=None):
         if not self._check.isEnabled():
             return
         self._check.setEnabled(False)
@@ -1728,38 +1939,35 @@ class Tray(QSystemTrayIcon):
         def work():
             try:
                 if offer:
-                    self.updated.emit("ready", updates.download(offer), True)
+                    self.updated.emit("ready", updates.download(offer), reason)
                 else:
-                    self.updated.emit("offer", updates.check(current), manual)
+                    name = updates.NAME if _IS_WIN else updates.MAC_NAME
+                    self.updated.emit("offer", updates.check(current, name), reason)
             except Exception as exc:
-                self.updated.emit("error", str(exc), manual)
+                self.updated.emit("error", str(exc), reason)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _update_done(self, state, value, manual):
+    def _update_done(self, state, value, reason):
         self._check.setEnabled(True)
         if state == "error":
             _log(f"[updates] {value}")
-            if manual:
+            if reason == "manual":
                 self.notify("Update failed", value)
         elif state == "ready":
             try:
-                os.startfile(str(value))
+                if _IS_WIN:
+                    os.startfile(str(value))
+                elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(value))):
+                    raise OSError(f"Could not open {value}")
             except OSError as exc:
                 self.notify("Could not launch installer", str(exc))
-        elif value:
-            from PySide6.QtWidgets import QMessageBox
-            self._check.setEnabled(False)
-            reply = QMessageBox.question(
-                None, "OverLex update",
-                f"Download and run the unsigned {value[0]} installer from GitHub? "
-                "Setup may close OverLex and will request administrator access.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            self._check.setEnabled(True)
-            if reply == QMessageBox.Yes:
-                self._update(True, value)
-        elif manual:
-            self.notify("OverLex", "No newer stable release found.")
+        else:
+            self._set_update_offer(value)
+            if value and reason in ("startup", "manual"):
+                self._confirm_update(value)
+            elif not value and reason == "manual":
+                self.notify("OverLex", "No newer stable release found.")
 
     def _toggle(self, on):
         if not on:
