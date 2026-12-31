@@ -364,16 +364,17 @@ class Tests(unittest.TestCase):
             overlay._track_pointer()
             self.assertEqual(len(overlay._glow), 1)
 
-            clock.return_value = 10.68
+            clock.return_value = 10.55
             overlay._track_pointer()
-            rect, progress = overlay._glow[0]
+            rect, progress, anchor = overlay._glow[0]
             self.assertGreater(progress, 0)
             self.assertLess(progress, 1)
             rendered = overlay.grab().toImage()
             scale = rendered.devicePixelRatio()
-            x = round(rect.center().x()*scale)
-            self.assertGreater(rendered.pixelColor(x, round((rect.top()+4)*scale)).alpha(), 0)
-            self.assertEqual(rendered.pixelColor(x, round((rect.bottom()-3)*scale)).alpha(), 0)
+            y = round(anchor.y()*scale)
+            for x in (anchor.x()-5, anchor.x(), anchor.x()+5):
+                self.assertGreater(rendered.pixelColor(round(x*scale), y).alpha(), 0)
+            self.assertEqual(rendered.pixelColor(round((rect.right()-4)*scale), y).alpha(), 0)
 
             clock.return_value = 11
             overlay._track_pointer()
@@ -384,6 +385,10 @@ class Tests(unittest.TestCase):
             clock.return_value = 12.15
             overlay._track_pointer()
             self.assertEqual(len(overlay._glow), 2)
+            rendered = overlay.grab().toImage()
+            second, _, anchor = overlay._glow[1]
+            self.assertGreater(rendered.pixelColor(round(anchor.x()*scale), round(second.top()*scale)).alpha(), 0)
+            self.assertEqual(rendered.pixelColor(round((second.right()-4)*scale), round(second.top()*scale)).alpha(), 0)
             signals.pad_select.emit("release", b"pad")
             args, kwargs = worker.call_args.kwargs["args"], worker.call_args.kwargs["kwargs"]
             self.assertEqual(kwargs["count"], 2)
@@ -505,6 +510,36 @@ class Tests(unittest.TestCase):
         self.assertEqual(cards[0][1].pixelSize(), 32)
         self.assertEqual(cards[0][6].left(), source[0])
         self.assertLessEqual(cards[0][6].right(), (source[2]+neighbor[0])/2)
+
+    def test_inline_results_and_notice_keep_a_screen_gutter(self):
+        overlay = app.ScreenOverlay(app.bus, app.ResultPresenter(app.bus))
+        overlay.resize(640, 320)
+        safe = app._inset_screen(overlay.rect())
+        face = typography.Face("Arial")
+        for bounds, room in (([0, 0, .23, .065], [0, 0, .6, .08]),
+                             ([.8, .935, 1, 1], [.65, .92, 1, 1])):
+            source = (bounds, bounds, Image.new("RGB", (80, 20)), (255, 255, 255), room)
+            cards = overlay._layout([("Сохранить", [source], face, 24/320, None)])
+            self.assertEqual(len(cards), 1)
+            self.assertEqual(cards[0][2], "Сохранить")
+            self.assertTrue(safe.contains(cards[0][6]))
+        overlay.resize(200, 80)
+        with patch.object(app, "_exclude_from_capture"):
+            overlay._notice("Перевод слишком длинный для маленького экрана", 1000)
+        self.assertTrue(app._inset_screen(overlay.rect()).contains(overlay._cards[0][0]))
+        overlay.clear()
+
+    def test_popups_fit_inset_work_area_on_negative_origin_screen(self):
+        screen = Mock(availableGeometry=Mock(return_value=app.QRect(-300, -170, 290, 155)))
+        safe = app._inset_screen(screen.availableGeometry())
+        with patch.object(app.QApplication, "screenAt", return_value=screen), \
+                patch.object(app, "_exclude_from_capture"), patch.object(app, "_grab_focus"):
+            for kind in (app.Overlay, app.BlockOverlay):
+                for x, y in ((-299, -169), (-11, -169), (-299, -16), (-11, -16)):
+                    popup = kind()
+                    popup.present(app._gen, x, y, "Откройте дверь и следуйте к башне. " * 4)
+                    self.assertTrue(safe.contains(popup.geometry()), popup.geometry())
+                    popup.close()
 
     def test_paragraph_uses_an_extra_row_only_when_clear(self):
         source = [(30, 20, 160, 43, "Open the"), (30, 53, 160, 76, "blue door")]

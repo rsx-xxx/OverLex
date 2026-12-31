@@ -253,7 +253,7 @@ from PySide6.QtWidgets import (QApplication, QWidget,
 from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QPointF, QRect, QRectF, QUrl
 from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
                              QFontMetrics, QFontMetricsF, QIcon, QImage, QPixmap,
-                             QAction, QDesktopServices, QLinearGradient)
+                             QAction, QDesktopServices, QRadialGradient)
 
 class _Bus(QObject):
     show       = Signal(int, int, int, str, object)
@@ -1028,6 +1028,7 @@ def _make_icon(size=64):
 
 OW=320; PAD_H=24; PAD_V=14; ABAR=3; R=12
 BW=440; MAX_BH=360  # block (sentence-mode) overlay: wider, taller, word-wrapped
+SCREEN_GUTTER = 16  # Logical pixels, including on high-DPI screens.
 C_BG = QColor(17, 37, 39, 245)
 C_ACCENT = QColor("#77F2C1")
 C_TR = QColor("#F6FCFA")
@@ -1065,15 +1066,32 @@ def _paint_card(painter, w, h, colors):
     painter.fillPath(bar, accent)
     painter.setClipping(False)
 
-def _place_near(widget, sx, sy):
-    scr = QApplication.screenAt(QPoint(sx,sy)) or QApplication.primaryScreen()
-    g = scr.geometry(); W,H = widget.width(),widget.height()
-    x=sx+22; y=sy-H-14
-    if x+W>g.right()-6:   x=sx-W-22
-    if x<g.left()+6:      x=g.left()+6
-    if y<g.top()+6:       y=sy+20
-    if y+H>g.bottom()-6:  y=g.bottom()-H-6
-    widget.move(x,y)
+def _inset_screen(bounds):
+    x = min(SCREEN_GUTTER, max(0, (bounds.width()-1)//2))
+    y = min(SCREEN_GUTTER, max(0, (bounds.height()-1)//2))
+    return bounds.adjusted(x, y, -x, -y)
+
+
+def _fit_screen_rect(rect, area):
+    w, h = min(rect.width(), area.width()), min(rect.height(), area.height())
+    x = min(max(rect.left(), area.left()), area.right()+1-w)
+    y = min(max(rect.top(), area.top()), area.bottom()+1-h)
+    return QRect(x, y, w, h)
+
+
+def _popup_area(sx, sy):
+    screen = QApplication.screenAt(QPoint(round(sx), round(sy))) or QApplication.primaryScreen()
+    return _inset_screen(screen.availableGeometry())
+
+
+def _place_near(widget, sx, sy, area):
+    w, h = widget.width(), widget.height()
+    x, y = round(sx)+22, round(sy)-h-14
+    if x+w > area.right()+1:
+        x = round(sx)-w-22
+    if y < area.top():
+        y = round(sy)+20
+    widget.move(_fit_screen_rect(QRect(x, y, w, h), area).topLeft())
 
 def _phys_to_logical(px, py):
     """pynput/mss report raw physical pixels on Windows; Qt's HiDPI-scaled
@@ -1106,6 +1124,7 @@ class Overlay(QWidget):
         self._timer = QTimer(self); self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
         self._text = ""; self._font = QFont("Segoe UI",20,QFont.Bold)
+        self._content = QRect()
         self._excluded = False
 
     def present(self, gen, sx, sy, word, colors=None):
@@ -1115,15 +1134,21 @@ class Overlay(QWidget):
         sx, sy = _phys_to_logical(sx, sy)
         self._text = word
         fname = "Segoe UI" if _IS_WIN else "SF Pro Display"
-        max_tw = OW-PAD_H*2-ABAR-6
+        area = _popup_area(sx, sy)
+        max_w = min(OW, area.width())
+        pad_h = min(PAD_H, max(0, (max_w-ABAR-7)//2))
+        pad_v = min(PAD_V, max(0, (area.height()-1)//3))
+        max_tw = max(1, max_w-pad_h*2-ABAR-6)
         for sz in range(23,10,-1):
             f = QFont(fname, sz, QFont.DemiBold)
-            if sz == 11 or QFontMetrics(f).horizontalAdvance(word) <= max_tw:
+            fm = QFontMetrics(f)
+            if sz == 11 or (fm.horizontalAdvance(word) <= max_tw and fm.height()+2*pad_v <= area.height()):
                 self._font = f; break
-        fm = QFontMetrics(self._font)
-        w = min(fm.horizontalAdvance(word)+PAD_H*2+ABAR+6, OW)
-        h = fm.height()+PAD_V*2
-        self.setFixedSize(w,h); self._place(sx,sy)
+        w = min(fm.horizontalAdvance(word)+pad_h*2+ABAR+6, max_w)
+        h = min(fm.height()+pad_v*2, area.height())
+        self._content = QRect(ABAR+pad_h, 0, max(1, w-ABAR-2*pad_h), h)
+        self.setFixedSize(w, h)
+        _place_near(self, sx, sy, area)
         if gen != _gen: return
         self.show()
         if _IS_MAC: self.raise_()
@@ -1138,16 +1163,13 @@ class Overlay(QWidget):
             except Exception as exc: _log(f"[focus] {exc}")
         self.update(); self._timer.start(HIDE_MS)
 
-    def _place(self, sx, sy):
-        _place_near(self, sx, sy)
-
     def paintEvent(self,_):
         p=QPainter(self)
         W,H=self.width(),self.height()
         _paint_card(p,W,H,self._colors)
         p.setFont(self._font); p.setPen(self._colors[1])
-        p.drawText(ABAR+PAD_H,0,W-ABAR-PAD_H*2,H,
-                   Qt.AlignLeft|Qt.AlignVCenter|Qt.TextSingleLine,self._text)
+        shown = QFontMetrics(self._font).elidedText(self._text, Qt.ElideRight, self._content.width())
+        p.drawText(self._content, Qt.AlignLeft|Qt.AlignVCenter|Qt.TextSingleLine, shown)
 
 # == Block overlay (sentence / region-translate mode) ========================
 
@@ -1159,13 +1181,22 @@ class BlockOverlay(Overlay):
         if gen != _gen: return
         self._colors = _card_colors(colors)
         self._text = text
-        self._font = QFont("Segoe UI" if _IS_WIN else "SF Pro Display", 15, QFont.Medium)
-        width = BW - 2*PAD_H - ABAR - 6
-        bounds = QFontMetrics(self._font).boundingRect(
-            QRect(0, 0, width, 100000), int(self._flags), text)
-        self.setFixedSize(BW, min(MAX_BH, bounds.height() + 2*PAD_V))
-        self._content = QRect(ABAR + PAD_H, PAD_V, width, self.height()-2*PAD_V)
-        _place_near(self, *_phys_to_logical(sx, sy))
+        sx, sy = _phys_to_logical(sx, sy)
+        area = _popup_area(sx, sy)
+        w, max_h = min(BW, area.width()), min(MAX_BH, area.height())
+        pad_h = min(PAD_H, max(0, (w-ABAR-7)//2))
+        pad_v = min(PAD_V, max(0, (max_h-1)//3))
+        width = max(1, w-2*pad_h-ABAR-6)
+        fname = "Segoe UI" if _IS_WIN else "SF Pro Display"
+        for size in range(15, 8, -1):
+            font = QFont(fname, size, QFont.Medium)
+            bounds = QFontMetrics(font).boundingRect(QRect(0, 0, width, 100000), int(self._flags), text)
+            if bounds.height()+2*pad_v <= max_h or size == 9:
+                break
+        self._font = font
+        self.setFixedSize(w, min(max_h, bounds.height()+2*pad_v))
+        self._content = QRect(ABAR+pad_h, pad_v, width, self.height()-2*pad_v)
+        _place_near(self, sx, sy, area)
         if gen != _gen: return
         self.show()
         if _IS_MAC: self.raise_()
@@ -1378,6 +1409,7 @@ class ScreenOverlay(QWidget):
         area = self._drag_bounds()
         x, y = monitor["left"], monitor["top"]
         w, h = monitor["width"], monitor["height"]
+        anchor = QPointF((ax-x)*self.width()/w, (ay-y)*self.height()/h)
         self._outline = QRect()
         if area is not None:
             l, t, r, b = area
@@ -1391,11 +1423,10 @@ class ScreenOverlay(QWidget):
             self._glow_finished = None
             self._glow_index = 0
         elif elapsed >= controllers.HOLD_S and self._preview is not None:
-            self._track_glow(now)
+            self._track_glow(now, anchor)
         progress = (elapsed-controllers.HOLD_S)/HOLD_PULSE_S
         self._pulse = None
-        if 0 <= progress < 1:
-            anchor = QPointF((ax-x)*self.width()/w, (ay-y)*self.height()/h)
+        if 0 <= progress < 1 and not self._glow:
             self._pulse = (anchor, progress)
         if area is None and self._pulse is None and not self._glow:
             self.hide()
@@ -1405,7 +1436,7 @@ class ScreenOverlay(QWidget):
             _exclude_from_capture(self)
         self.update()
 
-    def _track_glow(self, now):
+    def _track_glow(self, now, anchor):
         img, _, chain = self._preview
         if not chain:
             return
@@ -1420,13 +1451,15 @@ class ScreenOverlay(QWidget):
             self._glow_finished = now
         for i, (l, t, r, b, *_) in enumerate(chain[:self._glow_index+1]):
             rect = self._line_rect((l/img.width, t/img.height, r/img.width, b/img.height))
-            self._glow.append((rect, 1 if i < self._glow_index else progress))
+            self._glow.append((rect, 1 if i < self._glow_index else progress, anchor))
 
     def _notice(self, text, duration):
         font = self._font(20)
         metrics = QFontMetrics(font)
         w, h = metrics.horizontalAdvance(text)+2*PAD_H, metrics.height()+2*PAD_V
-        rect = QRect((self.width()-w)//2, self.height()-h-48, w, h)
+        rect = _fit_screen_rect(QRect((self.width()-w)//2, self.height()-h-48, w, h),
+                                _inset_screen(self.rect()))
+        text = metrics.elidedText(text, Qt.ElideRight, max(1, rect.width()-8))
         self._display([(rect, font, text, _card_colors(None), None, None, None)], duration)
 
     @staticmethod
@@ -1470,16 +1503,25 @@ class ScreenOverlay(QWidget):
 
     def _layout(self, items):
         cards = []
+        safe = _inset_screen(self.rect())
         for text, patches, face, size_ratio, overflow in items:
             rects = [self._line_rect(bounds) for bounds, _, _, _, _ in patches]
+            footprint = rects[0]
+            for rect in rects[1:]:
+                footprint = footprint.united(rect)
+            offset = _fit_screen_rect(footprint, safe).topLeft()-footprint.topLeft()
+            rects = [rect.translated(offset) for rect in rects]
             anchors = ([rect.left() for rect in rects], [rect.center().x() for rect in rects],
                        [rect.right() for rect in rects])
             align = min(range(len(anchors)), key=lambda i: max(anchors[i])-min(anchors[i]))
-            natural, expanded = zip(*(self._text_rooms(rect, self._line_rect(patch[4]), align)
-                                      for rect, patch in zip(rects, patches)))
+            rooms = [self._text_rooms(rect, self._line_rect(patch[4]).translated(offset), align)
+                     for rect, patch in zip(rects, patches)]
+            natural, expanded = zip(*((r.intersected(safe), e.intersected(safe)) for r, e in rooms))
             text = " ".join(text.split())
             size = max(1, round(size_ratio*self.height()))
-            extra = self._line_rect(overflow) if overflow is not None else None
+            extra = self._line_rect(overflow).translated(offset) if overflow is not None else None
+            if extra is not None and not safe.contains(extra):
+                extra = None
             fit = self._fit_inline(text, face, size, natural, expanded, extra)
             if fit is None:
                 continue
@@ -1530,8 +1572,8 @@ class ScreenOverlay(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(ring, 2))
             p.drawEllipse(anchor, radius, radius)
-        for rect, progress in self._glow:
-            self._paint_paragraph_glow(p, rect, progress)
+        for rect, progress, anchor in self._glow:
+            self._paint_paragraph_glow(p, rect, progress, anchor)
         # Paint the expanded background patches first so their edges cannot cover new text.
         for _, _, _, _, image, area, _ in self._cards:
             if image is not None:
@@ -1557,28 +1599,35 @@ class ScreenOverlay(QWidget):
                 p.restore()
 
     @staticmethod
-    def _paint_paragraph_glow(painter, rect, progress):
+    def _paint_paragraph_glow(painter, rect, progress, anchor):
         bounds = QRectF(rect.adjusted(-4, -3, 4, 3))
         frame = QPainterPath()
         frame.addRoundedRect(bounds, 5, 5)
         painter.save()
-        painter.setClipPath(frame)
-        if progress > 0:
-            filled = QRectF(bounds)
-            filled.setHeight(bounds.height()*progress)
-            if progress < 1:
-                gradient = QLinearGradient(filled.left(), filled.top(), filled.left(), filled.bottom())
-                gradient.setColorAt(0, QColor(75, 232, 177, 31))
-                gradient.setColorAt(1, QColor(117, 250, 204, 95))
-                painter.fillRect(filled, gradient)
-            else:
-                painter.fillRect(filled, QColor(75, 232, 177, 44))
-        painter.restore()
+        if progress < 1:
+            cx = min(max(anchor.x(), bounds.left()), bounds.right())
+            cy = min(max(anchor.y(), bounds.top()), bounds.bottom())
+            center = QPointF(cx, cy)
+            dx = max(cx-bounds.left(), bounds.right()-cx)
+            dy = max(cy-bounds.top(), bounds.bottom()-cy)
+            radius = 6+(math.hypot(dx, dy)+12)*progress*(2-progress)
+            gradient = QRadialGradient(center, radius)
+            gradient.setColorAt(0, QColor(75, 232, 177, 54))
+            gradient.setColorAt(.68, QColor(75, 232, 177, 38))
+            gradient.setColorAt(.88, QColor(117, 250, 204, 103))
+            gradient.setColorAt(1, QColor(117, 250, 204, 0))
+            painter.fillPath(frame, gradient)
+            reveal = QPainterPath()
+            reveal.addEllipse(center, radius*.88, radius*.88)
+            painter.setClipPath(reveal, Qt.IntersectClip)
+        else:
+            painter.fillPath(frame, QColor(75, 232, 177, 44))
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(QColor(119, 242, 193, 49), 5))
         painter.drawPath(frame)
         painter.setPen(QPen(QColor(119, 242, 193, 181), 1.3))
         painter.drawPath(frame)
+        painter.restore()
 
 # == Region selector ==========================================================
 

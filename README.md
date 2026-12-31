@@ -37,7 +37,9 @@ On Windows, the **2026 Steam Controller** uses **L5** by default. Change it unde
 | Keep holding after the glow fills | After a short pause, add the next nearby paragraph in the same column |
 | Hold and drag diagonally with the trackpad, then release | Translate the text inside the outline in place |
 
-The cursor pulses after about half a second while OCR finds the paragraph. Each paragraph pauses for just over a second after its glow fills. Release as soon as the last paragraph you want starts to glow. The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
+The cursor pulses after about half a second while OCR finds the paragraph. The glow spreads outward from the pointer, then pauses for just over a second after filling each paragraph. Release as soon as the last paragraph you want starts to glow. Translations leave a small margin around the edges of the display.
+
+The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
 
 **Original Steam Controller, Steam Deck, and other Steam Input devices.** Bind one button to hold `Ctrl` + `Alt` + `F8` (`Ctrl` + `Option` + `F8` on macOS). Add the keys in that order and release them when the button is released. Use either the Steam Input binding or the native OverLex shortcut for that button.
 
