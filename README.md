@@ -31,27 +31,28 @@ Existing installations without the updater need one manual upgrade.
 
 ## Controllers
 
-One button translates everything on screen, with each translation drawn over its
-original text. No cursor is needed. Press it again to dismiss the result.
+Point with a trackpad that moves the system cursor. On Windows with a Steam Controller (2026),
+use `L5` or choose another back button under **Steam Controller button** in the tray.
 
-| Controller | Tap: whole screen | Hold: last selected area |
-|---|---|---|
-| Steam Controller (2026), Windows | `L5` | `L5` |
-| Xbox-compatible, Windows | View + right stick click | View + right stick click |
-| Anything through Steam Input | bind a button to `Ctrl+Alt+Home` | bind a button to `Ctrl+Alt+End` |
+| Gesture | Translation |
+|---|---|
+| Point at a word and tap | Show the word's translation next to the cursor |
+| Point into a paragraph, hold briefly, then release | Translate the paragraph in place |
+| Hold and drag diagonally with the trackpad, then release | Translate text inside the outlined rectangle in place |
 
-- Choose `L4`, `L5`, `R4`, `R5` or **Off** under **Steam Controller button** in the tray.
-  Steam can stay open and no Steam layout is required. If your game layout already
-  uses that button, the game reacts to it too, so pick a free one.
-- The last area is the region you last dragged with the mouse gesture, such as a
-  dialogue box. Until you select one, holding translates the whole screen.
-- Use the Steam Input route for PlayStation, Switch and Steam Deck controls, the
-  original Steam Controller, and macOS (`Ctrl+Option+Home` / `End`). In the game's
-  controller layout, add the three keys to one button in that order. Do not also bind the button
-  selected in the tray, or both shortcuts fire and cancel each other.
-- Run games in borderless or windowed mode. Exclusive fullscreen hides overlays.
-- All recognized English text on the screen goes to the translation service,
-  including chat and names. OCR itself stays local.
+If the trackpad controls the camera or a joystick, set its behavior to **As Mouse** in the
+Steam Input layout for the desktop or game. Use a free back button so the game can leave it
+unbound. Run games in borderless or windowed mode so the overlay is visible.
+
+For the original Steam Controller, Steam Deck, other Steam Input devices, and macOS, bind a
+button to hold `Ctrl+Alt+F8` (`Ctrl+Option+F8` on macOS) for the same pointing gestures.
+Add the three keys in order and hold them until the button is released. Use either a Steam Input
+binding or the native OverLex back button for that control.
+
+For whole-screen translation, bind `Ctrl+Alt+Home` (`Ctrl+Option+Home` on macOS) or tap
+**View + right stick click** on an Xbox-compatible controller. `Ctrl+Alt+End` or holding the Xbox
+chord reuses the last mouse selection if available. Whole-screen mode sends recognized English
+text from the active display to the translation service. OCR runs locally.
 
 ## Download
 

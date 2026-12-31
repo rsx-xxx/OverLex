@@ -57,8 +57,9 @@ class _XInputState(ctypes.Structure):
 class Listener:
     """button() returns the selected back button name, or None when switched off."""
 
-    def __init__(self, button, action, log):
+    def __init__(self, button, action, log, select):
         self._button, self._action, self._log = button, action, log
+        self._select = select
         self._open = set()
         self._lock = threading.Lock()
 
@@ -98,23 +99,32 @@ class Listener:
 
     def _read_steam(self, hid, path):
         device = hid.device()
-        gesture, mask, seen = Gesture(), 0, False
+        active, seen = 0, False
         try:
             device.open_path(path)
             while True:
                 report = device.read(64, 100)
                 buttons = steam_buttons(report)
+                wanted = BUTTONS.get(self._button(), 0)
+                if active and active != wanted:
+                    self._select("cancel", path)
+                    active = 0
                 if buttons is not None:
                     if not seen:
                         seen = True
                         self._log("[pad] Steam Controller reports received")
-                    mask = buttons
-                wanted = BUTTONS.get(self._button(), 0)
-                self._emit(gesture.feed(bool(mask & wanted), time.monotonic()))
+                    down = buttons & wanted
+                    if down and not active:
+                        self._select("press", path)
+                    elif active and not down:
+                        self._select("release", path)
+                    active = down
         except (OSError, ValueError) as exc:
             if seen:
                 self._log(f"[pad] Steam Controller disconnected: {exc}")
         finally:
+            if active:
+                self._select("cancel", path)
             device.close()
             with self._lock:
                 self._open.discard(path)

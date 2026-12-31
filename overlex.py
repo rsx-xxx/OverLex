@@ -4,11 +4,11 @@ OverLex - Screen Translation Overlay
 Ctrl + Middle Click (Win) / Option + Click (mac) -> instant EN->RU word translation.
 Same gesture, but drag before releasing -> select a region, OCR the whole thing,
 translate it as one block of text.
-Controller back button or Ctrl+Alt+Home -> translate the whole screen in place.
+Steam Controller back button -> point and translate. Ctrl+Alt+Home -> whole screen.
 Windows: PowerShell / Windows.Media.Ocr
 macOS:   Swift / Vision.framework
 """
-import os, sys, re, time, threading, signal, io, platform, tempfile
+import os, sys, re, time, threading, signal, io, math, platform, tempfile
 from pathlib import Path
 from collections import OrderedDict
 import urllib.request, urllib.parse, json as _json
@@ -16,7 +16,7 @@ import urllib.request, urllib.parse, json as _json
 import controllers
 import updates
 import mss
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageChops, ImageEnhance, ImageStat
 from pynput import mouse as pmouse, keyboard as pkeyboard
 
 _IS_WIN = platform.system() == "Windows"
@@ -251,7 +251,7 @@ from PySide6.QtWidgets import (QApplication, QWidget,
                              QSystemTrayIcon, QMenu)
 from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QRect
 from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
-                             QFontMetrics, QIcon, QPixmap,
+                             QFontMetrics, QIcon, QImage, QPixmap,
                              QAction)
 
 class _Bus(QObject):
@@ -265,6 +265,7 @@ class _Bus(QObject):
     sel_end = Signal(int, int, int)
     sel_cancel = Signal()
     pad = Signal(str)
+    pad_select = Signal(str, object)
     show_screen = Signal(int, object)
     scan_done = Signal(int, str)
 bus = _Bus()
@@ -404,9 +405,15 @@ def _cancel_selection():
 _HOTKEYS = {pkeyboard.Key.home: "screen", pkeyboard.Key.end: "area"} \
     if hasattr(pkeyboard.Key, "home") else {}
 _hot_down = set()
+_SELECT_KEY = pkeyboard.Key.f8
 
 def _kp(k):
     global _ctrl, _alt
+    if k == _SELECT_KEY:
+        if _ctrl and _alt and k not in _hot_down:
+            _hot_down.add(k)
+            bus.pad_select.emit("press", "keyboard")
+        return
     if k in _HOTKEYS:
         # A held button auto-repeats; only the first press may toggle.
         if _ctrl and _alt and k not in _hot_down:
@@ -423,6 +430,8 @@ def _kp(k):
 
 def _kr(k):
     global _ctrl, _alt
+    if k == _SELECT_KEY and k in _hot_down:
+        bus.pad_select.emit("release", "keyboard")
     _hot_down.discard(k)
     if k in _CTRL_KEYS: _ctrl = False
     elif k in _ALT_KEYS: _alt = False
@@ -578,7 +587,7 @@ def _group_text(rows):
 
 def _group_blocks(rows):
     """Cluster OCR boxes from a whole screen into paragraphs.
-    Returns [(left, top, right, bottom, text, line_height)] in reading order."""
+    Keep the source line rectangles inside each paragraph."""
     boxes = []
     for bbox, text, _ in rows:
         if text.strip():
@@ -599,15 +608,53 @@ def _group_blocks(rows):
     for l, t, r, b, text in sorted(lines, key=lambda line: (line[1], line[0])):
         height = b-t
         for block in blocks:
-            if (-.3*height <= t-block[3] <= .9*height
-                    and .6 <= height/block[5] <= 1.7
-                    and min(r, block[2]) > max(l, block[0])):
+            pl, pt, pr, pb = block[6][-1]
+            aligned = min(abs(l-pl), abs(r-pr), abs(l+r-pl-pr)/2) <= height
+            if (aligned and -.2*height <= t-pb <= 1.1*height
+                    and .7*(pb-pt) <= height <= 1.5*(pb-pt)
+                    and min(r, pr) > max(l, pl)):
                 block[0], block[2], block[3] = min(l, block[0]), max(r, block[2]), max(b, block[3])
                 block[4] += " " + text
+                block[6].append((l, t, r, b))
                 break
         else:
-            blocks.append([l, t, r, b, text, height])
+            blocks.append([l, t, r, b, text, height, [(l, t, r, b)]])
     return [tuple(block) for block in blocks]
+
+
+def _point_block(blocks, x, y):
+    def distance(line):
+        l, t, r, b = line
+        return max(l-x, x-r, 0)**2 + max(t-y, y-b, 0)**2
+
+    if blocks:
+        nearest = min(blocks, key=lambda block: min(map(distance, block[6])))
+        # Allow the space between lines, while leaving distant text unselected.
+        if min(map(distance, nearest[6])) <= max(6, nearest[5]/2)**2:
+            return [nearest]
+    return []
+
+
+def _line_patch(img, bounds):
+    """Interpolate the background from the strips bordering a source line."""
+    l, t, r, b = bounds
+    edges = Image.new("RGB", (r-l, 2))
+    for row, y in enumerate((max(0, t-1), min(img.height-1, b))):
+        edges.paste(img.crop((l, y, r, y+1)), (0, row))
+    patch = edges.resize((r-l, b-t), Image.Resampling.BILINEAR, box=(0, .5, r-l, 1.5))
+    source = img.crop(bounds)
+    red, green, blue = ImageChops.difference(source, patch).split()
+    difference = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    histogram = difference.histogram()
+    pixels = 0
+    for contrast in range(255, 23, -1):
+        pixels += histogram[contrast]
+        if pixels >= max(1, (r-l)*(b-t)//12):
+            break
+    mask = difference.point([255 if value >= contrast else 0 for value in range(256)])
+    if not mask.getbbox():
+        return patch, _sample_colors(source)[1]
+    return patch, tuple(ImageStat.Stat(source, mask).median)
 
 def _worth_translating(text):
     # Skips FPS counters, ammo, button glyphs and text that is already Russian.
@@ -639,10 +686,10 @@ def _tr_many(texts):
 MAX_BLOCKS = 40
 _last_region = None
 
-def _active_monitor():
+def _active_monitor(point=None):
     """Monitor of the foreground window (a game may hide or lock the cursor)."""
-    x, y = _current_xy()
-    if _IS_WIN:
+    x, y = point if point is not None else _current_xy()
+    if point is None and _IS_WIN:
         import ctypes
         from ctypes import wintypes
         u32 = ctypes.windll.user32
@@ -655,23 +702,61 @@ def _active_monitor():
     return next((m for m in monitors if m["left"] <= x < m["left"]+m["width"]
                  and m["top"] <= y < m["top"]+m["height"]), monitors[0])
 
-def _run_screen(monitor, gen):
+def _run_screen(monitor, gen, point=None, selection=None, word=False):
     message = "Текст не найден"
     try:
         time.sleep(0.08)  # let a dismissed popup leave the screen
+        if gen != _gen: return
         with mss.MSS() as sct:
             raw = sct.grab(monitor)
             img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        blocks = [b for b in _group_blocks(_ocr(img)) if _worth_translating(b[4])]
+        ox, oy = monitor["left"], monitor["top"]
+        if word:
+            x, y = point
+            l, t = x-CAPTURE_W//2, y-CAPTURE_H//2
+            crop = img.crop((l-ox, t-oy, l-ox+CAPTURE_W, t-oy+CAPTURE_H))
+            _run(x, y, gen, (crop, l, t))
+            return
+        scan = img
+        if max(img.size) > 4096:
+            scan = img.copy()
+            scan.thumbnail((4096, 4096))
+        rows = _ocr(scan)
+        if scan is not img:
+            sx, sy = img.width/scan.width, img.height/scan.height
+            rows = [([(x*sx, y*sy) for x, y in box], text, score) for box, text, score in rows]
+        if selection is not None:
+            l, t, r, b = selection
+            selected = []
+            for row in rows:
+                x, y, w, h = _rect(row[0])
+                if l <= ox+x+w/2 <= r and t <= oy+y+h/2 <= b:
+                    selected.append(row)
+            rows = selected
+        blocks = [b for b in _group_blocks(rows) if _worth_translating(b[4])]
+        if point is not None:
+            blocks = _point_block(blocks, point[0]-ox, point[1]-oy)
         blocks = sorted(blocks, key=lambda b: (b[2]-b[0])*(b[3]-b[1]), reverse=True)[:MAX_BLOCKS]
         blocks.sort(key=lambda b: (b[1], b[0]))
         _log(f"[screen] gen={gen} blocks={len(blocks)}")
         if gen != _gen or not blocks: return
         translated = _tr_many([b[4] for b in blocks])
-        cards = [((l/img.width, t/img.height, r/img.width, b/img.height), h/img.height, text,
-                  _sample_colors(img.crop((int(l), int(t), int(r)+1, int(b)+1))))
-                 for (l, t, r, b, source, h), text in zip(blocks, translated)
-                 if text and text != source]
+        if gen != _gen: return
+        cards = []
+        for (_, _, _, _, source, _, lines), text in zip(blocks, translated):
+            if not text or text == source:
+                continue
+            patches = []
+            for l, t, r, b in lines:
+                bounds = (max(0, math.floor(l)), max(0, math.floor(t)),
+                          min(img.width, math.ceil(r)), min(img.height, math.ceil(b)))
+                left, top, right, bottom = bounds
+                if left < right and top < bottom:
+                    patch, fg = _line_patch(img, bounds)
+                    patches.append(((left/img.width, top/img.height, right/img.width, bottom/img.height),
+                                    patch, fg))
+            if patches:
+                cards.append((text, patches))
         if cards:
             bus.show_screen.emit(gen, cards)
         else:
@@ -680,7 +765,8 @@ def _run_screen(monitor, gen):
         message = "Ошибка перевода"
         _log(f"[screen] gen={gen} {e}"); import traceback; _log(traceback.format_exc())
     finally:
-        bus.scan_done.emit(gen, message)
+        if not word:
+            bus.scan_done.emit(gen, message)
 
 def _run_last_area(region, gen):
     _run_region(*region, gen)
@@ -1005,7 +1091,6 @@ SCREEN_MS = 30000
 
 class ScreenOverlay(QWidget):
     """Click-through layer with every translation drawn over its source text."""
-    _flags = Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap
 
     def __init__(self, signals, presenter):
         super().__init__()
@@ -1018,7 +1103,13 @@ class ScreenOverlay(QWidget):
         self._cards = []; self._pending = None
         self._timer = QTimer(self); self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.clear)
+        self._track = QTimer(self)
+        self._track.setInterval(16)
+        self._track.timeout.connect(self._track_pointer)
+        self._selection = None
+        self._outline = QRect()
         signals.pad.connect(self.action)
+        signals.pad_select.connect(self.select)
         signals.hide_now.connect(self.clear)
         signals.show_block.connect(self._popup_shown)
         signals.show_screen.connect(self.present)
@@ -1026,6 +1117,9 @@ class ScreenOverlay(QWidget):
 
     def clear(self):
         self._timer.stop()
+        self._track.stop()
+        self._selection = None
+        self._outline = QRect()
         self._pending = None
         self._cards = []
         self.hide()
@@ -1046,9 +1140,7 @@ class ScreenOverlay(QWidget):
             monitor = _active_monitor()
         except Exception as exc:
             _log(f"[screen] monitor lookup failed: {exc}"); return
-        lx, ly = _phys_to_logical(monitor["left"]+1, monitor["top"]+1)
-        screen = QApplication.screenAt(QPoint(int(lx), int(ly))) or QApplication.primaryScreen()
-        self.setGeometry(screen.geometry())
+        self._place_on_monitor(monitor)
         self._pending = gen
         self._notice("Перевожу…", SCREEN_MS)
         if kind == "area" and _last_region:
@@ -1057,17 +1149,77 @@ class ScreenOverlay(QWidget):
             target, args = _run_screen, (monitor, gen)
         threading.Thread(target=target, args=args, daemon=True).start()
 
+    def _place_on_monitor(self, monitor):
+        lx, ly = _phys_to_logical(monitor["left"]+1, monitor["top"]+1)
+        screen = QApplication.screenAt(QPoint(int(lx), int(ly))) or QApplication.primaryScreen()
+        self.setGeometry(screen.geometry())
+
+    def select(self, event, source):
+        if event == "press":
+            if self._selection or (_tray_ref and not _tray_ref.enabled):
+                return
+            _cancel_selection()
+            point = _current_xy()
+            try:
+                monitor = _active_monitor(point)
+            except Exception as exc:
+                _log(f"[pad] monitor lookup failed: {exc}"); return
+            self._place_on_monitor(monitor)
+            self._selection = (source, _gen, time.monotonic(), point, monitor)
+            self._track.start()
+            return
+        if not self._selection or self._selection[0] != source:
+            return
+        _, gen, started, point, monitor = self._selection
+        area = self._drag_bounds()
+        self.clear()
+        if event != "release" or gen != _gen:
+            return
+        word = area is None and time.monotonic()-started < controllers.HOLD_S
+        if not word:
+            self._pending = gen
+        threading.Thread(target=_run_screen,
+                         args=(monitor, gen, point if area is None else None, area, word),
+                         daemon=True).start()
+
+    def _drag_bounds(self):
+        _, _, _, (ax, ay), monitor = self._selection
+        x, y = _current_xy()
+        x = min(max(x, monitor["left"]), monitor["left"]+monitor["width"]-1)
+        y = min(max(y, monitor["top"]), monitor["top"]+monitor["height"]-1)
+        if abs(ax-x) >= 8 and abs(ay-y) >= 8:
+            return min(ax, x), min(ay, y), max(ax, x), max(ay, y)
+        return None
+
+    def _track_pointer(self):
+        _, gen, started, _, monitor = self._selection
+        if gen != _gen or time.monotonic()-started > 90:
+            self.clear()
+            return
+        area = self._drag_bounds()
+        if area is None:
+            self.hide()
+            return
+        l, t, r, b = area
+        x, y = monitor["left"], monitor["top"]
+        w, h = monitor["width"], monitor["height"]
+        self._outline = self._line_rect(((l-x)/w, (t-y)/h, (r-x)/w, (b-y)/h))
+        if not self.isVisible():
+            self.show()
+            _exclude_from_capture(self)
+        self.update()
+
     def _notice(self, text, duration):
         font = self._font(20)
         metrics = QFontMetrics(font)
         w, h = metrics.horizontalAdvance(text)+2*PAD_H, metrics.height()+2*PAD_V
         rect = QRect((self.width()-w)//2, self.height()-h-48, w, h)
-        self._display([(rect, font, text, _card_colors(None))], duration)
+        self._display([(rect, font, text, _card_colors(None), None)], duration)
 
     @staticmethod
     def _font(pixels):
         font = QFont("Segoe UI" if _IS_WIN else "SF Pro Display")
-        font.setPixelSize(pixels); font.setWeight(QFont.DemiBold)
+        font.setPixelSize(pixels)
         return font
 
     def _display(self, cards, duration):
@@ -1089,38 +1241,73 @@ class ScreenOverlay(QWidget):
         self._pending = None
         self._display(self._layout(items), SCREEN_MS)
 
+    def _line_rect(self, bounds):
+        l, t, r, b = bounds
+        x, y = round(l*self.width()), round(t*self.height())
+        return QRect(x, y, max(1, round(r*self.width())-x), max(1, round(b*self.height())-y))
+
     def _layout(self, items):
-        W, H = self.width(), self.height()
-        cards, placed = [], []
-        for (l, t, r, b), line, text, colors in items:
-            left, top = int(l*W)-8, int(t*H)-4
-            width, height = int((r-l)*W)+16, int((b-t)*H)+8
-            width = min(max(width, 140), W)
-            # Russian runs longer than English: shrink a little, then grow downward.
-            size = max(16, min(48, int(line*H*.8)))
-            while True:
+        cards = []
+        for text, patches in items:
+            rects = [self._line_rect(bounds) for bounds, _, _ in patches]
+            anchors = ([rect.left() for rect in rects], [rect.center().x() for rect in rects],
+                       [rect.right() for rect in rects])
+            align = min(range(len(anchors)), key=lambda i: max(anchors[i])-min(anchors[i]))
+            words = text.split()
+            for size in range(max(1, min(rect.height() for rect in rects)), 0, -1):
                 font = self._font(size)
-                needed = QFontMetrics(font).boundingRect(
-                    QRect(0, 0, width-16, 100000), int(self._flags), text).height()+8
-                if needed <= height or size <= 16: break
-                size -= 1
-            rect = QRect(left, top, width, max(height, needed))
-            for other in placed:
-                if rect.intersects(other): rect.moveTop(other.bottom()+2)
-            rect.moveLeft(max(0, min(rect.left(), W-rect.width())))
-            rect.moveTop(max(0, min(rect.top(), H-rect.height())))
-            placed.append(rect)
-            cards.append((rect, font, text, _card_colors(colors)))
+                metrics = QFontMetrics(font)
+                lines = []
+                index = 0
+                for row, rect in enumerate(rects):
+                    line = ""
+                    reserve = min(len(rects)-row-1, max(0, len(words)-index-1))
+                    while index < len(words)-reserve:
+                        candidate = f"{line} {words[index]}".strip()
+                        ink = metrics.tightBoundingRect(candidate)
+                        if max(metrics.horizontalAdvance(candidate), ink.width()) > rect.width() \
+                                or ink.height() > rect.height():
+                            break
+                        line = candidate
+                        index += 1
+                    lines.append(line)
+                if index == len(words):
+                    break
+            else:
+                continue
+            for rect, line, (_, patch, fg) in zip(rects, lines, patches):
+                image = QImage(patch.tobytes(), patch.width, patch.height,
+                               patch.width*3, QImage.Format_RGB888).copy()
+                cards.append((rect, font, line, (QColor(*fg), align), image))
         return cards
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        for rect, font, text, (background, foreground, _accent) in self._cards:
-            p.setPen(Qt.NoPen); p.setBrush(background)
-            p.drawRoundedRect(rect, 6, 6)
-            p.setFont(font); p.setPen(foreground)
-            p.drawText(rect.adjusted(8, 4, -8, -4), int(self._flags), text)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        if not self._outline.isNull():
+            p.setBrush(QColor(32, 184, 173, 36))
+            p.setPen(QPen(C_ACCENT, 2))
+            p.drawRect(self._outline)
+        for rect, font, text, colors, image in self._cards:
+            p.setFont(font)
+            if image is None:
+                background, foreground, _ = colors
+                p.setPen(Qt.NoPen); p.setBrush(background)
+                p.drawRoundedRect(rect, 6, 6)
+                p.setPen(foreground)
+                p.drawText(rect, Qt.AlignCenter, text)
+            else:
+                p.save()
+                p.setClipRect(rect)
+                p.drawImage(rect, image)
+                foreground, align = colors
+                p.setPen(foreground)
+                ink = QFontMetrics(font).tightBoundingRect(text)
+                offset = (rect.width()-ink.width())*align//2
+                p.drawText(QPoint(rect.left()+offset-ink.left(),
+                                  rect.top()+(rect.height()-ink.height())//2-ink.top()), text)
+                p.restore()
 
 # == Region selector ==========================================================
 
@@ -1398,7 +1585,7 @@ class Tray(QSystemTrayIcon):
         from PySide6.QtGui import QActionGroup
         self._pad_menu = self._menu.addMenu("Steam Controller button")
         self._pad_group = QActionGroup(self._pad_menu)
-        for label, name in [(n, n) for n in controllers.BUTTONS] + [("Off (all controllers)", None)]:
+        for label, name in [(n, n) for n in controllers.BUTTONS] + [("Off (native shortcuts)", None)]:
             action = self._pad_menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(_settings["pad_button"] == name)
@@ -1509,7 +1696,8 @@ def main():
     _ms_listener = ms
     kb.daemon = ms.daemon = True; kb.start(); ms.start()
     if _IS_WIN:
-        controllers.Listener(lambda: _settings["pad_button"], bus.pad.emit, _log).start()
+        controllers.Listener(lambda: _settings["pad_button"], bus.pad.emit, _log,
+                             bus.pad_select.emit).start()
     _log("[main] listeners OK")
 
     if _IS_MAC and not _mac_accessibility_trusted():

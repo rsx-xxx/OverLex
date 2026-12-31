@@ -10,7 +10,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["PYNPUT_BACKEND"] = "dummy"
 import mss
 import updates
-from PIL import Image
+from PIL import Image, ImageDraw
 from PySide6.QtWidgets import QApplication
 
 with patch("platform.system", return_value="Windows"):
@@ -258,10 +258,11 @@ class Tests(unittest.TestCase):
         hid = Mock()
         hid.device.return_value.read.side_effect = [release, press, [], release, OSError("gone")]
         actions = []
-        listener = controllers.Listener(lambda: "L5", actions.append, Mock())
+        listener = controllers.Listener(lambda: "L5", Mock(), Mock(),
+                                        lambda event, source: actions.append((event, source)))
         listener._open.add(b"pad")
         listener._read_steam(hid, b"pad")
-        self.assertEqual(actions, ["screen"])
+        self.assertEqual(actions, [("press", b"pad"), ("release", b"pad")])
         self.assertFalse(listener._open)
         hid.device.return_value.write.assert_not_called()
         hid.device.return_value.send_feature_report.assert_not_called()
@@ -277,6 +278,80 @@ class Tests(unittest.TestCase):
             app._kr(Key.home); app._kp(Key.home)
             self.assertEqual(signals.pad.emit.call_count, 2)
             app._kr(Key.home)
+
+    def test_point_hotkey_emits_one_press_and_release(self):
+        with patch.object(app, "bus") as signals, patch.object(app, "_ctrl", True), \
+                patch.object(app, "_alt", True):
+            app._kp(app._SELECT_KEY)
+            app._kp(app._SELECT_KEY)
+            app._kr(app._SELECT_KEY)
+            app._kr(app._SELECT_KEY)
+        self.assertEqual([call.args for call in signals.pad_select.emit.call_args_list],
+                         [("press", "keyboard"), ("release", "keyboard")])
+
+    def test_trackpad_gestures_and_cancel(self):
+        signals = app._Bus()
+        overlay = app.ScreenOverlay(signals, app.ResultPresenter(signals))
+        monitor = dict(left=0, top=0, width=800, height=600)
+        with patch.object(app, "bus", signals), patch.object(app, "_current_xy") as pointer, \
+                patch.object(app, "_active_monitor", return_value=monitor), \
+                patch.object(app, "_exclude_from_capture"), patch.object(app.time, "monotonic") as clock, \
+                patch.object(app.threading, "Thread") as worker:
+            for cursor, duration, point, area, word in (
+                ((41, 41), .15, (40, 40), None, True),
+                ((41, 41), .60, (40, 40), None, False),
+                ((150, 95), .65, None, (40, 40, 150, 95), False),
+            ):
+                clock.return_value = 10
+                pointer.return_value = (40, 40)
+                signals.pad_select.emit("press", b"pad")
+                clock.return_value += duration
+                pointer.return_value = cursor
+                overlay._track_pointer()
+                self.assertEqual(overlay.isVisible(), area is not None)
+                signals.pad_select.emit("release", b"another pad")
+                self.assertIsNotNone(overlay._selection)
+                signals.pad_select.emit("release", b"pad")
+                self.assertFalse(overlay.isVisible())
+                self.assertEqual(worker.call_args.kwargs["args"], (monitor, app._gen, point, area, word))
+            worker.reset_mock()
+            signals.pad_select.emit("press", b"pad")
+            signals.pad_select.emit("cancel", b"pad")
+            signals.pad_select.emit("release", b"pad")
+            worker.assert_not_called()
+            self.assertFalse(overlay._track.isActive())
+
+    def test_inline_selection_preserves_bounds_and_colors(self):
+        def line(l, t, r, b, text):
+            return [(l, t), (r, t), (r, b), (l, b)], text, 1
+
+        bg, fg = (27, 40, 80), (252, 192, 72)
+        img = Image.new("RGB", (500, 200), bg)
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((25, 33, 124, 47), fill=fg)
+        draw.rectangle((25, 58, 105, 72), fill=fg)
+        rows = [line(20, 30, 130, 50, "Open the"), line(20, 55, 110, 75, "blue door"),
+                line(260, 30, 390, 50, "Private chat")]
+        signals = app._Bus()
+        overlay = app.ScreenOverlay(signals, app.ResultPresenter(signals))
+        overlay.resize(500, 200)
+        monitor = dict(left=-500, top=0, width=500, height=200)
+        raw = Mock(size=img.size, bgra=img.tobytes("raw", "BGRX"))
+        with patch.object(app, "bus", signals), patch.object(mss, "MSS") as mss_mock, \
+                patch.object(app, "_ocr", return_value=rows), patch.object(app, "_exclude_from_capture"), \
+                patch.object(app, "_tr", return_value="Откройте синюю дверь") as translate:
+            mss_mock.return_value.__enter__.return_value.grab.return_value = raw
+            for options in ({"point": (-460, 63)}, {"selection": (-485, 25, -350, 78)}):
+                translate.reset_mock()
+                app._run_screen(monitor, app._gen, **options)
+                translate.assert_called_once_with("Open the blue door")
+                self.assertEqual([card[0].getRect() for card in overlay._cards],
+                                 [(20, 30, 110, 20), (20, 55, 90, 20)])
+                self.assertEqual(" ".join(card[2] for card in overlay._cards), "Откройте синюю дверь")
+                self.assertEqual(overlay._cards[0][3][0].getRgb()[:3], fg)
+                self.assertEqual(overlay._cards[0][4].pixelColor(10, 8).getRgb()[:3], bg)
+                overlay.grab()
+                overlay.clear()
 
     def test_blocks(self):
         def word(x, y, w, text):
