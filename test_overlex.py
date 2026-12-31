@@ -4,6 +4,7 @@ import io
 import os
 import tempfile
 import unittest
+from concurrent.futures import Future
 from unittest.mock import patch, Mock
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -349,9 +350,11 @@ class Tests(unittest.TestCase):
         signals = app._Bus()
         overlay = app.ScreenOverlay(signals, app.ResultPresenter(signals))
         monitor = dict(left=0, top=0, width=800, height=600)
+        first, second_result = Future(), Future()
         with patch.object(app, "bus", signals), patch.object(app, "_current_xy", return_value=(40, 45)), \
                 patch.object(app, "_active_monitor", return_value=monitor), \
                 patch.object(app, "_exclude_from_capture"), patch.object(app.time, "monotonic") as clock, \
+                patch.object(app, "_prefetch_hold", side_effect=[first, second_result]) as submit, \
                 patch.object(app.threading, "Thread") as worker:
             clock.return_value = 10
             signals.pad_select.emit("press", b"pad")
@@ -360,9 +363,11 @@ class Tests(unittest.TestCase):
             self.assertIs(worker.call_args.kwargs["target"], app._scan_pad_hold)
             signals.pad_preview.emit(app._gen, preview)
             self.assertFalse(overlay._glow)
+            submit.assert_not_called()
             clock.return_value = 10.5
             overlay._track_pointer()
             self.assertEqual(len(overlay._glow), 1)
+            submit.assert_called_once_with(app._gen, "Open the gate")
 
             clock.return_value = 10.55
             overlay._track_pointer()
@@ -385,6 +390,8 @@ class Tests(unittest.TestCase):
             clock.return_value = 12.15
             overlay._track_pointer()
             self.assertEqual(len(overlay._glow), 2)
+            self.assertEqual([call.args[-1] for call in submit.call_args_list],
+                             ["Open the gate", "Follow the trail"])
             rendered = overlay.grab().toImage()
             second, _, anchor = overlay._glow[1]
             self.assertGreater(rendered.pixelColor(round(anchor.x()*scale), round(second.top()*scale)).alpha(), 0)
@@ -393,12 +400,16 @@ class Tests(unittest.TestCase):
             args, kwargs = worker.call_args.kwargs["args"], worker.call_args.kwargs["kwargs"]
             self.assertEqual(kwargs["count"], 2)
             self.assertFalse(overlay._glow)
+            self.assertTrue(overlay._activity.isActive())
+            first.set_result("Откройте ворота")
+            second_result.set_result("Идите по тропе")
             with patch.object(app, "_capture_monitor") as capture, patch.object(app, "_ocr") as ocr, \
-                    patch.object(app, "_tr", return_value="Откройте ворота\nИдите по тропе") as translate:
+                    patch.object(app, "_tr") as translate:
                 app._run_screen(*args, **kwargs)
-                translate.assert_called_once_with("Open the gate\nFollow the trail")
+                translate.assert_not_called()
                 capture.assert_not_called()
                 ocr.assert_not_called()
+            self.assertFalse(overlay._activity.isActive())
 
             clock.return_value = 20
             signals.pad_select.emit("press", b"pad")
@@ -409,6 +420,42 @@ class Tests(unittest.TestCase):
             signals.pad_preview.emit(app._gen, preview)
             self.assertEqual(worker.call_args.kwargs["kwargs"]["count"], 1)
             self.assertFalse(overlay._glow)
+            overlay.clear()
+
+    def test_hold_excludes_heading_and_stops_at_dialog_gap(self):
+        def row(l, t, r, b, text):
+            return [(l, t), (r, t), (r, b), (l, b)], text, 1
+
+        rows = [row(88, 55, 290, 94, "Hemisphere"),
+                row(108, 108, 503, 137, "Reeds. A vast temperate band. The"),
+                row(109, 148, 520, 178, "coastline is bent into a large half-lake."),
+                row(106, 215, 490, 243, "Many city-states litter the landscape.")]
+        chain = app._paragraph_chain(app._group_blocks(rows, selection=True), 285, 160)
+        self.assertEqual(len(chain), 1)
+        self.assertTrue(chain[0][4].startswith("Reeds."))
+        self.assertEqual(len(chain[0][6]), 2)
+
+    def test_ctrl_middle_hold_routes_to_shared_selection(self):
+        data = Mock()
+        data.pt.x, data.pt.y = 120, 80
+        signals = app._Bus()
+        overlay = app.ScreenOverlay(signals, app.ResultPresenter(signals))
+        monitor = dict(left=0, top=0, width=800, height=600)
+        with patch.object(app, "bus", signals), patch.object(app, "_tray_ref", Mock()), \
+                patch.object(app, "_ms_listener", Mock()) as listener, \
+                patch.object(ctypes, "windll", create=True) as win, \
+                patch.object(app, "_active_monitor", return_value=monitor), \
+                patch.object(app.time, "monotonic") as clock, patch.object(app.threading, "Thread") as worker:
+            win.user32.GetAsyncKeyState.return_value = 0x8000
+            clock.return_value = 10
+            app._win_event_filter(app.WM_MBUTTONDOWN, data)
+            self.assertEqual(overlay._selection[0], "mouse")
+            self.assertEqual(overlay._selection[3], (120, 80))
+            clock.return_value = 10.55
+            app._win_event_filter(app.WM_MBUTTONUP, data)
+            self.assertIs(worker.call_args.kwargs["target"], app._run_screen)
+            self.assertEqual(worker.call_args.kwargs["args"][2:], ((120, 80), None, False))
+            self.assertEqual(listener.suppress_event.call_count, 2)
             overlay.clear()
 
     def test_inline_selection_preserves_bounds_and_colors(self):

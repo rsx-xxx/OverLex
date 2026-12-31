@@ -11,6 +11,7 @@ macOS:   Swift / Vision.framework
 import os, sys, re, time, threading, signal, io, math, platform, tempfile
 from pathlib import Path
 from collections import OrderedDict
+from concurrent.futures import Future
 import urllib.request, urllib.parse, json as _json
 
 import controllers
@@ -268,6 +269,7 @@ class _Bus(QObject):
     pad = Signal(str)
     pad_select = Signal(str, object)
     pad_preview = Signal(int, object)
+    mouse_hold = Signal(str, int, int, int)
     show_screen = Signal(int, object)
     scan_done = Signal(int, str)
 bus = _Bus()
@@ -446,22 +448,28 @@ def _mm(x, y):
         dx, dy = x-_press_xy[0], y-_press_xy[1]
         if dx*dx + dy*dy >= DRAG_PX*DRAG_PX:
             _dragging = True
+            bus.mouse_hold.emit("cancel", _gen, int(x), int(y))
             bus.sel_start.emit(int(_press_xy[0]), int(_press_xy[1]))
     if _dragging:
         bus.sel_move.emit(int(x), int(y))
 
 def _mc(x, y, b, pressed):
-    global _armed, _drag_button, _press_xy, _dragging
+    global _armed, _drag_button, _press_xy, _dragging, _press_time
     if _armed:
         if not pressed and b == _drag_button:
             _armed = False
             if _dragging:
                 _dragging = False
                 bus.sel_end.emit(_gen, int(x), int(y))
-            elif _IS_WIN:
-                bus.word.emit(_gen, *_press_xy)
+            elif time.monotonic()-_press_time >= controllers.HOLD_S:
+                bus.sel_cancel.emit()
+                bus.mouse_hold.emit("release", _gen, *_press_xy)
             else:
-                _start_at(*_press_xy)
+                bus.mouse_hold.emit("cancel", _gen, *_press_xy)
+                if _IS_WIN:
+                    bus.word.emit(_gen, *_press_xy)
+                else:
+                    _start_at(*_press_xy)
         return
     if not pressed: return
     trigger = ((_IS_MAC and b == pmouse.Button.left and _alt) or
@@ -475,13 +483,16 @@ def _mc(x, y, b, pressed):
         bus.hide_now.emit()
         if _IS_WIN:
             bus.freeze.emit(gen, int(x), int(y))
-        _armed = True; _drag_button = b; _press_xy = (x, y); _dragging = False
+        _armed = True; _drag_button = b; _press_xy = (int(x), int(y)); _dragging = False
+        _press_time = time.monotonic()
+        bus.mouse_hold.emit("press", gen, *_press_xy)
     elif (_IS_MAC and b != pmouse.Button.left) or (_IS_WIN and b != pmouse.Button.middle):
         _next_gen()
         bus.hide_now.emit()
 
 _middle_owned = False
 _wheel_until = 0.0
+_press_time = 0.0
 
 def _win_event_filter(msg, data):
     # Swallow the Ctrl+MiddleClick gesture at the OS level so Windows' native
@@ -612,9 +623,14 @@ def _group_blocks(rows, selection=False):
         for block in blocks:
             pl, pt, pr, pb, previous = block[6][-1]
             aligned = min(abs(l-pl), abs(r-pr), abs(l+r-pl-pr)/2) <= height
+            heading_break = selection and not text.isupper() and (
+                (previous.isupper() and pr-pl < .8*(r-l)) or
+                (len(previous.split()) <= 4 and len(text.split()) >= 5 and pr-pl < .65*(r-l)
+                 and not previous.endswith((".", "!", "?", "…"))
+                 and (pb-pt > 1.12*height or l-pl > .55*height)))
             # Text at a sentence ending followed by wider vertical spacing often starts a new paragraph.
             gap = (.6 if previous.endswith((".", "!", "?", "…")) else .78) if selection else 1.1
-            if (aligned and -.2*height <= t-pb <= gap*height
+            if (aligned and not heading_break and -.2*height <= t-pb <= gap*height
                     and .7*(pb-pt) <= height <= 1.5*(pb-pt)
                     and min(r, pr) > max(l, pl)):
                 block[0], block[2], block[3] = min(l, block[0]), max(r, block[2]), max(b, block[3])
@@ -645,12 +661,19 @@ def _paragraph_chain(blocks, x, y):
         return chain
     # Follow nearby, similarly sized text in the same column. Stop at a section break.
     for block in blocks:
-        l, t, r, b, _, h, _ = chain[-1]
+        l, t, r, b, text, h, _ = chain[-1]
         nl, nt, nr, _, _, nh, _ = block
         gap = nt-b
         overlap = min(r, nr)-max(l, nl)
         alignment = min(abs(l-nl), abs(r-nr), abs(l+r-nl-nr)/2)
-        if (nt > t and -.15*h <= gap <= 3*h and .7*h <= nh <= 1.45*h
+        limit = 2.1*h
+        if text.endswith((".", "!", "?", "…")):
+            lines = chain[-1][6]
+            limit = 1.9*h
+            if len(lines) > 1:
+                leading = max(after[1]-before[3] for before, after in zip(lines, lines[1:]))
+                limit = min(limit, max(.55*h, 1.65*leading))
+        if (nt > t and -.15*h <= gap <= limit and .7*h <= nh <= 1.45*h
                 and alignment <= 1.4*h and overlap >= .55*min(r-l, nr-nl)):
             chain.append(block)
     return chain
@@ -756,6 +779,22 @@ def _tr_many(texts):
 
 MAX_BLOCKS = 40
 _last_region = None
+_hold_slots = threading.BoundedSemaphore(3)
+
+
+def _prefetch_hold(gen, source):
+    future = Future()
+
+    def work():
+        with _hold_slots:
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(_tr(source) if gen == _gen else None)
+                except Exception as exc:
+                    future.set_exception(exc)
+
+    threading.Thread(target=work, daemon=True).start()
+    return future
 
 def _active_monitor(point=None):
     """Monitor of the foreground window (a game may hide or lock the cursor)."""
@@ -819,7 +858,7 @@ def _scan_pad_hold(monitor, point, gen):
         bus.pad_preview.emit(gen, preview)
 
 
-def _run_screen(monitor, gen, point=None, selection=None, word=False, preview=None, count=1):
+def _run_screen(monitor, gen, point=None, selection=None, word=False, preview=None, count=1, prefetched=()):
     message = "Текст не найден"
     try:
         if gen != _gen: return
@@ -856,10 +895,21 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False, preview=No
             blocks.sort(key=lambda b: (b[1], b[0]))
         _log(f"[screen] gen={gen} blocks={len(blocks)}")
         if gen != _gen or not blocks: return
-        translated = _tr_many([b[4] for b in blocks])
+        focused = preview is not None or point is not None
+        if prefetched:
+            translated = []
+            for i, block in enumerate(blocks):
+                if gen != _gen: return
+                text = prefetched[i].result() if i < len(prefetched) else _tr(block[4])
+                translated.append(text)
+        elif focused:
+            # Keep translations associated with their own paragraph, even if a provider joins lines.
+            translated = [_tr(b[4]) for b in blocks if gen == _gen]
+        else:
+            translated = _tr_many([b[4] for b in blocks])
         if gen != _gen: return
         cards = []
-        for (_, _, _, _, source, _, lines), text in zip(blocks, translated):
+        for (block_l, _, block_r, _, source, _, lines), text in zip(blocks, translated):
             if gen != _gen: return
             if not text or text == source:
                 continue
@@ -872,6 +922,11 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False, preview=No
                 if left < right and top < bottom:
                     (pl, pt, pr, pb), patch, fg, ink = _line_patch(img, bounds)
                     space = _line_space(bounds, all_boxes, img.width, img.height)
+                    if focused:
+                        # Borrow room on ragged lines within the highlighted frame only.
+                        sl, st, sr, sb = space
+                        space = (max(sl, math.floor(block_l)/img.width), st,
+                                 min(sr, math.ceil(block_r)/img.width), sb)
                     patches.append(((left/img.width, top/img.height, right/img.width, bottom/img.height),
                                     (pl/img.width, pt/img.height, pr/img.width, pb/img.height), patch, fg, space))
                     samples.append((original, ink, bottom-top))
@@ -885,7 +940,7 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False, preview=No
                     pixels = typography.estimate_size(original, line_height, face)
                 if source.isupper():
                     text = text.upper()
-                overflow = _paragraph_space(lines, all_boxes, img.width, img.height)
+                overflow = None if focused else _paragraph_space(lines, all_boxes, img.width, img.height)
                 cards.append((text, patches, face, pixels/img.height, overflow))
         if cards:
             bus.show_screen.emit(gen, cards)
@@ -1271,6 +1326,11 @@ class ScreenOverlay(QWidget):
         self._track = QTimer(self)
         self._track.setInterval(16)
         self._track.timeout.connect(self._track_pointer)
+        self._activity = QTimer(self)
+        self._activity.setInterval(32)
+        self._activity.timeout.connect(self._track_activity)
+        self._prefetched = []
+        self._working_glow = []
         self._selection = None
         self._outline = QRect()
         self._pulse = None
@@ -1283,6 +1343,7 @@ class ScreenOverlay(QWidget):
         self._glow = []
         signals.pad.connect(self.action)
         signals.pad_select.connect(self.select)
+        signals.mouse_hold.connect(self.mouse_hold)
         signals.pad_preview.connect(self._preview_ready)
         signals.hide_now.connect(self.clear)
         signals.show_block.connect(self._popup_shown)
@@ -1292,6 +1353,11 @@ class ScreenOverlay(QWidget):
     def clear(self):
         self._timer.stop()
         self._track.stop()
+        self._activity.stop()
+        for future in self._prefetched:
+            future.cancel()
+        self._prefetched = []
+        self._working_glow = []
         self._selection = None
         self._outline = QRect()
         self._pulse = None
@@ -1342,36 +1408,54 @@ class ScreenOverlay(QWidget):
             if self._selection or (_tray_ref and not _tray_ref.enabled):
                 return
             _cancel_selection()
-            point = _current_xy()
-            try:
-                monitor = _active_monitor(point)
-            except Exception as exc:
-                _log(f"[pad] monitor lookup failed: {exc}"); return
-            self._place_on_monitor(monitor)
-            self._selection = (source, _gen, time.monotonic(), point, monitor)
-            self._track.start()
+            self._begin_selection(source, _gen, _current_xy())
             return
         if not self._selection or self._selection[0] != source:
             return
         _, gen, started, point, monitor = self._selection
-        area = self._drag_bounds()
-        word = area is None and time.monotonic()-started < controllers.HOLD_S
+        area = None if source == "mouse" else self._drag_bounds()
+        word = source != "mouse" and area is None and time.monotonic()-started < controllers.HOLD_S
         is_hold = area is None and not word
         preview, loading = self._preview, self._preview_phase == "loading"
         count = max(1, len(self._glow))
+        glow, prefetched = [], ()
+        if is_hold and event == "release" and gen == _gen:
+            glow = self._glow
+            prefetched, self._prefetched = tuple(self._prefetched[:count]), self._prefetched[count:]
         self.clear()
         if event != "release" or gen != _gen:
             return
         if not word:
             self._pending = gen
+        if glow:
+            self._show_working_glow(glow)
         if is_hold and loading:
             self._after_release = (gen, point, monitor)
             return
-        self._release_scan(monitor, gen, point, area, word, preview if is_hold else None, count)
+        self._release_scan(monitor, gen, point, area, word, preview if is_hold else None, count, prefetched)
+
+    def _begin_selection(self, source, gen, point):
+        try:
+            monitor = _active_monitor(point)
+        except Exception as exc:
+            _log(f"[hold] monitor lookup failed: {exc}"); return
+        self._place_on_monitor(monitor)
+        self._selection = (source, gen, time.monotonic(), point, monitor)
+        self._track.start()
+
+    def mouse_hold(self, event, gen, x, y):
+        if gen != _gen:
+            return
+        if event == "press":
+            self._begin_selection("mouse", gen, (x, y))
+        elif self._selection and self._selection[0] == "mouse":
+            self.select(event, "mouse")
 
     @staticmethod
-    def _release_scan(monitor, gen, point, area=None, word=False, preview=None, count=1):
+    def _release_scan(monitor, gen, point, area=None, word=False, preview=None, count=1, prefetched=()):
         options = {"preview": preview, "count": count} if preview is not None else {}
+        if prefetched:
+            options["prefetched"] = prefetched
         threading.Thread(target=_run_screen,
                          args=(monitor, gen, point if area is None else None, area, word),
                          kwargs=options,
@@ -1384,6 +1468,11 @@ class ScreenOverlay(QWidget):
             _, point, monitor = self._after_release
             self._after_release = None
             # The hold was released before the first glow, so use the anchor only.
+            if preview is not None and preview[2]:
+                img, _, chain = preview
+                l, t, r, b, *_ = chain[0]
+                rect = self._line_rect((l/img.width, t/img.height, r/img.width, b/img.height))
+                self._show_working_glow([(rect, 1, QPointF(rect.center()))])
             self._release_scan(monitor, gen, point, preview=preview)
         elif self._selection and self._selection[1] == gen:
             self._preview = preview
@@ -1400,13 +1489,13 @@ class ScreenOverlay(QWidget):
         return None
 
     def _track_pointer(self):
-        _, gen, started, (ax, ay), monitor = self._selection
+        source, gen, started, (ax, ay), monitor = self._selection
         now = time.monotonic()
         elapsed = now-started
         if gen != _gen or elapsed > 90:
             self.clear()
             return
-        area = self._drag_bounds()
+        area = None if source == "mouse" else self._drag_bounds()
         x, y = monitor["left"], monitor["top"]
         w, h = monitor["width"], monitor["height"]
         anchor = QPointF((ax-x)*self.width()/w, (ay-y)*self.height()/h)
@@ -1423,7 +1512,7 @@ class ScreenOverlay(QWidget):
             self._glow_finished = None
             self._glow_index = 0
         elif elapsed >= controllers.HOLD_S and self._preview is not None:
-            self._track_glow(now, anchor)
+            self._track_glow(now, anchor, gen)
         progress = (elapsed-controllers.HOLD_S)/HOLD_PULSE_S
         self._pulse = None
         if 0 <= progress < 1 and not self._glow:
@@ -1436,7 +1525,7 @@ class ScreenOverlay(QWidget):
             _exclude_from_capture(self)
         self.update()
 
-    def _track_glow(self, now, anchor):
+    def _track_glow(self, now, anchor, gen):
         img, _, chain = self._preview
         if not chain:
             return
@@ -1452,6 +1541,22 @@ class ScreenOverlay(QWidget):
         for i, (l, t, r, b, *_) in enumerate(chain[:self._glow_index+1]):
             rect = self._line_rect((l/img.width, t/img.height, r/img.width, b/img.height))
             self._glow.append((rect, 1 if i < self._glow_index else progress, anchor))
+        if len(self._prefetched) < len(self._glow):
+            source = chain[len(self._prefetched)][4]
+            self._prefetched.append(_prefetch_hold(gen, source))
+
+    def _track_activity(self):
+        if self._pending != _gen:
+            self.clear()
+        else:
+            self.update()
+
+    def _show_working_glow(self, glow):
+        self._working_glow = glow
+        self.show()
+        _exclude_from_capture(self)
+        self._activity.start()
+        self.update()
 
     def _notice(self, text, duration):
         font = self._font(20)
@@ -1469,6 +1574,8 @@ class ScreenOverlay(QWidget):
         return font
 
     def _display(self, cards, duration):
+        self._activity.stop()
+        self._working_glow = []
         self._cards = cards
         self.show()
         if _IS_MAC: self.raise_()
@@ -1572,8 +1679,13 @@ class ScreenOverlay(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(ring, 2))
             p.drawEllipse(anchor, radius, radius)
-        for rect, progress, anchor in self._glow:
+        for i, (rect, progress, anchor) in enumerate(self._glow):
             self._paint_paragraph_glow(p, rect, progress, anchor)
+            if i < len(self._prefetched) and not self._prefetched[i].done():
+                self._paint_activity(p, rect)
+        for rect, _, anchor in self._working_glow:
+            self._paint_paragraph_glow(p, rect, 1, anchor)
+            self._paint_activity(p, rect)
         # Paint the expanded background patches first so their edges cannot cover new text.
         for _, _, _, _, image, area, _ in self._cards:
             if image is not None:
@@ -1597,6 +1709,18 @@ class ScreenOverlay(QWidget):
                 y = min(max(y, room.top()), room.top()+room.height()-ink.height())
                 p.drawText(QPointF(x-ink.left(), y-ink.top()), text)
                 p.restore()
+
+    @staticmethod
+    def _paint_activity(painter, rect):
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(rect.adjusted(-6, -5, 6, 5)), 7, 7)
+        period = max(1, path.length()/2.2)
+        pen = QPen(QColor(189, 255, 226, 220), 2.2)
+        pen.setDashPattern([period*.18, period*.82])
+        pen.setDashOffset(-period*((time.monotonic()/1.15) % 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(pen)
+        painter.drawPath(path)
 
     @staticmethod
     def _paint_paragraph_glow(painter, rect, progress, anchor):

@@ -26,6 +26,8 @@ Point at a word, drag around a paragraph, or translate text in place while you p
 
 Use `Esc` to cancel or dismiss the result. On macOS, `Ctrl` + `Option` + `Space` also translates the word under the cursor.
 
+For paragraph selection, point at the text and hold `Ctrl` + middle mouse on Windows or `Option` + left mouse on macOS. Release to show the translation. Move the pointer while holding to draw a region.
+
 ## 🎮 Steam Controller and Steam Input
 
 On Windows, the **2026 Steam Controller** uses **L5** by default. Change it under **Steam Controller button** in the OverLex tray menu.
@@ -37,7 +39,7 @@ On Windows, the **2026 Steam Controller** uses **L5** by default. Change it unde
 | Keep holding after the glow fills | After a short pause, add the next nearby paragraph in the same column |
 | Hold and drag diagonally with the trackpad, then release | Translate the text inside the outline in place |
 
-The cursor pulses after about half a second while OCR finds the paragraph. The glow spreads outward from the pointer, then pauses for just over a second after filling each paragraph. Release as soon as the last paragraph you want starts to glow. Translations leave a small margin around the edges of the display.
+The cursor pulses after about half a second while OCR finds the paragraph. The glow spreads outward from the pointer, then pauses for just over a second after filling each paragraph. Release as soon as the last paragraph you want starts to glow. A light travels around the border while OverLex translates highlighted text in the background. Results appear on release, or as soon as they're ready. Translations leave a small margin around the edges of the display.
 
 The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
 
@@ -53,7 +55,7 @@ The trackpad needs to move the system cursor. If it controls the camera, set the
 
 ## 🔒 OCR and translation
 
-Screen captures stay in memory and OCR runs on the device. Recognized English text is sent to Google Translate or MyMemory. Whole-screen mode can include text from other windows on the active display.
+Screen captures stay in memory and OCR runs on the device. Recognized English text is sent to Google Translate or MyMemory. During a hold, each paragraph is sent when it starts to glow. Whole-screen mode can include text from other windows on the active display.
 
 If the original text comes back unchanged, check `overlex.log` in `%LOCALAPPDATA%\OverLex\` on Windows or `~/Library/Application Support/OverLex/` on macOS.
 
