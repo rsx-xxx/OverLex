@@ -250,7 +250,7 @@ _log("[OverLex] OCR ready")
 
 from PySide6.QtWidgets import (QApplication, QWidget,
                              QSystemTrayIcon, QMenu)
-from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QRect
+from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QPointF, QRect
 from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
                              QFontMetrics, QIcon, QImage, QPixmap,
                              QAction)
@@ -768,11 +768,13 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False):
                     if ink is not None and 4 <= len(original) <= 120:
                         samples.append((original, ink))
             if patches:
-                face = None
+                face, size_ratio = None, None
                 if samples:
                     original, ink = max(samples, key=lambda sample: len(sample[0]))
-                    face = typography.match_font(original, ink)
-                cards.append((text, patches, face))
+                    match = typography.match_font(original, ink)
+                    if match:
+                        face, size_ratio = match.face, match.pixels/img.height
+                cards.append((text, patches, face, size_ratio))
         if cards:
             bus.show_screen.emit(gen, cards)
         else:
@@ -1104,6 +1106,7 @@ class ResultPresenter(QObject):
 # == Whole-screen translation (controller mode) ===============================
 
 SCREEN_MS = 30000
+HOLD_PULSE_S = .24
 
 class ScreenOverlay(QWidget):
     """Click-through layer with every translation drawn over its source text."""
@@ -1124,6 +1127,7 @@ class ScreenOverlay(QWidget):
         self._track.timeout.connect(self._track_pointer)
         self._selection = None
         self._outline = QRect()
+        self._pulse = None
         signals.pad.connect(self.action)
         signals.pad_select.connect(self.select)
         signals.hide_now.connect(self.clear)
@@ -1136,6 +1140,7 @@ class ScreenOverlay(QWidget):
         self._track.stop()
         self._selection = None
         self._outline = QRect()
+        self._pulse = None
         self._pending = None
         self._cards = []
         self.hide()
@@ -1208,18 +1213,26 @@ class ScreenOverlay(QWidget):
         return None
 
     def _track_pointer(self):
-        _, gen, started, _, monitor = self._selection
-        if gen != _gen or time.monotonic()-started > 90:
+        _, gen, started, (ax, ay), monitor = self._selection
+        elapsed = time.monotonic()-started
+        if gen != _gen or elapsed > 90:
             self.clear()
             return
         area = self._drag_bounds()
-        if area is None:
-            self.hide()
-            return
-        l, t, r, b = area
         x, y = monitor["left"], monitor["top"]
         w, h = monitor["width"], monitor["height"]
-        self._outline = self._line_rect(((l-x)/w, (t-y)/h, (r-x)/w, (b-y)/h))
+        self._outline = QRect()
+        if area is not None:
+            l, t, r, b = area
+            self._outline = self._line_rect(((l-x)/w, (t-y)/h, (r-x)/w, (b-y)/h))
+        progress = (elapsed-controllers.HOLD_S)/HOLD_PULSE_S
+        self._pulse = None
+        if 0 <= progress < 1:
+            anchor = QPointF((ax-x)*self.width()/w, (ay-y)*self.height()/h)
+            self._pulse = (anchor, progress)
+        if area is None and self._pulse is None:
+            self.hide()
+            return
         if not self.isVisible():
             self.show()
             _exclude_from_capture(self)
@@ -1262,20 +1275,30 @@ class ScreenOverlay(QWidget):
         x, y = round(l*self.width()), round(t*self.height())
         return QRect(x, y, max(1, round(r*self.width())-x), max(1, round(b*self.height())-y))
 
+    @staticmethod
+    def _text_rect(rect, patch_rect):
+        # Translated glyphs may have taller ascenders or deeper descenders than the source.
+        pad = max(0, min(rect.top()-patch_rect.top(), patch_rect.bottom()-rect.bottom()))
+        return rect.adjusted(0, -pad, 0, pad)
+
     def _layout(self, items):
         cards = []
-        for text, patches, face in items:
+        for text, patches, face, size_ratio in items:
             rects = [self._line_rect(bounds) for bounds, _, _, _ in patches]
+            areas = [self._line_rect(area) for _, area, _, _ in patches]
+            text_rects = [self._text_rect(rect, area) for rect, area in zip(rects, areas)]
             anchors = ([rect.left() for rect in rects], [rect.center().x() for rect in rects],
                        [rect.right() for rect in rects])
             align = min(range(len(anchors)), key=lambda i: max(anchors[i])-min(anchors[i]))
             words = text.split()
-            for size in range(max(1, min(rect.height() for rect in rects)), 0, -1):
+            source_pixels = (round(size_ratio*self.height()) if size_ratio is not None else
+                             min(rect.height() for rect in rects))
+            for size in range(max(1, source_pixels), 0, -1):
                 font = face.font(size) if face else self._font(size)
                 metrics = QFontMetrics(font)
                 lines = []
                 index = 0
-                for row, rect in enumerate(rects):
+                for row, rect in enumerate(text_rects):
                     line = ""
                     reserve = min(len(rects)-row-1, max(0, len(words)-index-1))
                     while index < len(words)-reserve:
@@ -1291,10 +1314,10 @@ class ScreenOverlay(QWidget):
                     break
             else:
                 continue
-            for rect, line, (_, area, patch, fg) in zip(rects, lines, patches):
+            for rect, area, line, (_, _, patch, fg) in zip(rects, areas, lines, patches):
                 image = QImage(patch.tobytes(), patch.width, patch.height,
                                patch.width*3, QImage.Format_RGB888).copy()
-                cards.append((rect, font, line, (QColor(*fg), align), image, self._line_rect(area)))
+                cards.append((rect, font, line, (QColor(*fg), align), image, area))
         return cards
 
     def paintEvent(self, _):
@@ -1305,11 +1328,19 @@ class ScreenOverlay(QWidget):
             p.setBrush(QColor(32, 184, 173, 36))
             p.setPen(QPen(C_ACCENT, 2))
             p.drawRect(self._outline)
+        if self._pulse is not None:
+            anchor, progress = self._pulse
+            radius = 6+16*(1-(1-progress)**2)
+            ring = QColor(C_ACCENT)
+            ring.setAlpha(round(230*(1-progress)**2))
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(ring, 2))
+            p.drawEllipse(anchor, radius, radius)
         # Paint the expanded background patches first so their edges cannot cover new text.
         for _, _, _, _, image, area in self._cards:
             if image is not None:
                 p.drawImage(area, image)
-        for rect, font, text, colors, image, _ in self._cards:
+        for rect, font, text, colors, image, area in self._cards:
             p.setFont(font)
             if image is None:
                 background, foreground, _ = colors
@@ -1319,7 +1350,7 @@ class ScreenOverlay(QWidget):
                 p.drawText(rect, Qt.AlignCenter, text)
             else:
                 p.save()
-                p.setClipRect(rect)
+                p.setClipRect(self._text_rect(rect, area))
                 foreground, align = colors
                 p.setPen(foreground)
                 ink = QFontMetrics(font).tightBoundingRect(text)

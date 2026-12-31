@@ -13,6 +13,7 @@ FAMILIES = (
     "Trebuchet MS", "Inter", "Roboto", "Times New Roman", "Georgia", "Cambria",
     "Palatino Linotype", "Garamond", "Consolas", "Courier New", "Menlo",
 )
+REFERENCE_PIXELS = 36
 
 
 class Face(NamedTuple):
@@ -28,13 +29,18 @@ class Face(NamedTuple):
         return font
 
 
+class FontMatch(NamedTuple):
+    face: Face
+    pixels: float
+
+
 def _normalize(ink, size):
     return ink.resize(size, Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(.65))
 
 
 @lru_cache(maxsize=512)
 def _template(text, face, size):
-    font = face.font(36)
+    font = face.font(REFERENCE_PIXELS)
     metrics = QFontMetrics(font)
     bounds = metrics.tightBoundingRect(text)
     if bounds.isEmpty():
@@ -54,11 +60,11 @@ def _template(text, face, size):
     if area is None:
         return None
     ink = ink.crop(area)
-    return _normalize(ink, size), ink.width/ink.height
+    return _normalize(ink, size), ink.width/ink.height, ink.height
 
 
 def match_font(text, ink):
-    """Return the closest supported face when the capture has usable text pixels."""
+    """Return the closest face and estimated em size in capture pixels."""
     if sum(c.isalpha() for c in text) < 4 or len(text) > 120:
         return None
     bounds = ink.point(lambda pixel: 255 if pixel >= 48 else 0).getbbox()
@@ -81,9 +87,14 @@ def match_font(text, ink):
             template = _template(text, face, size)
             if template is None:
                 continue
-            expected, ratio = template
+            expected, ratio, height = template
             delta = ImageStat.Stat(ImageChops.difference(sample, expected)).mean[0]
-            score = delta + 24*abs(log(aspect/ratio))
+            width_ratio = aspect/ratio
+            score = delta + 38*abs(log(width_ratio))
             if score < best_score:
-                best_score, best = score, face
+                best_score = score
+                # Use height as the primary ruler. Width adds a modest correction
+                # because letter and word spacing can vary by app.
+                correction = (2+min(1.15, max(.85, width_ratio)))/3
+                best = FontMatch(face, REFERENCE_PIXELS*ink.height/height*correction)
     return best

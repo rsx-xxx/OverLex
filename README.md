@@ -15,7 +15,7 @@ Point at a word, drag around a paragraph, or translate text in place while you p
 
 ![Before and after showing an English game journal translated to Russian in the same layout, with a gold serif title and italic body](tools/assets/translation-preview.png)
 
-*Original demo text and an OverLex render. In-place mode fits the translation into the source lines and picks a close font, weight, and slant from common installed fonts that support Cyrillic. Custom game fonts and textured backgrounds are approximated from screen pixels.*
+*Original demo text and an OverLex render. In-place mode estimates the source font, size, weight, and slant. It keeps that size when the translation fits and scales the text down when needed. Custom game fonts and textured backgrounds are approximated from screen pixels.*
 
 ## 🖱️ Quick start
 
@@ -33,10 +33,10 @@ On Windows, the **2026 Steam Controller** uses **L5** by default. Change it unde
 | Back-button gesture | Result |
 | --- | --- |
 | Point at a word and tap | Show its translation near the cursor |
-| Point at a paragraph, hold briefly, then release | Translate the paragraph in place |
+| Point at a paragraph, hold until the cursor pulses, then release | Translate the paragraph in place |
 | Hold and drag diagonally with the trackpad, then release | Translate the text inside the outline in place |
 
-The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
+The cursor pulse appears after about half a second and confirms the hold before release. The trackpad needs to move the system cursor. If it controls the camera, set the trackpad to **As Mouse** in your Steam Input layout. Use a button that's free in the game and play in borderless or windowed mode so the overlay can appear.
 
 **Original Steam Controller, Steam Deck, and other Steam Input devices.** Bind one button to hold `Ctrl` + `Alt` + `F8` (`Ctrl` + `Option` + `F8` on macOS). Add the keys in that order and release them when the button is released. Use either the Steam Input binding or the native OverLex shortcut for that button.
 

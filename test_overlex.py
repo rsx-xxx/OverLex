@@ -301,6 +301,7 @@ class Tests(unittest.TestCase):
             for cursor, duration, point, area, word in (
                 ((41, 41), .15, (40, 40), None, True),
                 ((41, 41), .60, (40, 40), None, False),
+                ((41, 41), .90, (40, 40), None, False),
                 ((150, 95), .65, None, (40, 40, 150, 95), False),
             ):
                 clock.return_value = 10
@@ -309,11 +310,20 @@ class Tests(unittest.TestCase):
                 clock.return_value += duration
                 pointer.return_value = cursor
                 overlay._track_pointer()
-                self.assertEqual(overlay.isVisible(), area is not None)
+                pulsing = app.controllers.HOLD_S <= duration < app.controllers.HOLD_S+app.HOLD_PULSE_S
+                self.assertEqual(overlay._pulse is not None, pulsing)
+                self.assertEqual(overlay.isVisible(), area is not None or pulsing)
+                if pulsing and area is None:
+                    anchor, _ = overlay._pulse
+                    image = overlay.grab().toImage()
+                    x, y = round(anchor.x()*image.devicePixelRatio()), round(anchor.y()*image.devicePixelRatio())
+                    self.assertTrue(any(image.pixelColor(px, y).alpha() > 0
+                                        for px in range(x, x+round(24*image.devicePixelRatio()))))
                 signals.pad_select.emit("release", b"another pad")
                 self.assertIsNotNone(overlay._selection)
                 signals.pad_select.emit("release", b"pad")
                 self.assertFalse(overlay.isVisible())
+                self.assertIsNone(overlay._pulse)
                 self.assertEqual(worker.call_args.kwargs["args"], (monitor, app._gen, point, area, word))
             worker.reset_mock()
             signals.pad_select.emit("press", b"pad")
@@ -354,7 +364,7 @@ class Tests(unittest.TestCase):
                 overlay.grab()
                 overlay.clear()
 
-    def test_font_match_recognizes_serif_italic_and_monospace(self):
+    def test_font_match_recognizes_family_style_and_size(self):
         from pathlib import Path
         from PySide6.QtGui import QFontDatabase
 
@@ -371,15 +381,33 @@ class Tests(unittest.TestCase):
                      ("Courier New.ttf", "Courier New", False))
         text = "Open the blue door beside the stairs"
         for filename, family, italic in cases:
-            with self.subTest(family=family):
-                font = ImageFont.truetype(str(fonts / filename), 34)
-                img = Image.new("RGB", (1000, 75), "#192741")
-                ImageDraw.Draw(img).text((8, 8), text, font=font, fill="#efbd76")
-                _, _, _, ink = app._line_patch(img, (0, 0, img.width, img.height))
-                face = typography.match_font(text, ink)
-                self.assertIsNotNone(face)
-                self.assertEqual((face.family, face.italic), (family, italic))
+            for pixels in (22, 34, 48):
+                with self.subTest(family=family, pixels=pixels):
+                    font = ImageFont.truetype(str(fonts / filename), pixels)
+                    img = Image.new("RGB", (1200, 75), "#192741")
+                    ImageDraw.Draw(img).text((8, 8), text, font=font, fill="#efbd76")
+                    _, _, _, ink = app._line_patch(img, (0, 0, img.width, img.height))
+                    match = typography.match_font(text, ink)
+                    self.assertIsNotNone(match)
+                    self.assertEqual((match.face.family, match.face.italic), (family, italic))
+                    self.assertAlmostEqual(match.pixels, pixels, delta=2.5)
         self.assertIsNone(typography.match_font(text, Image.new("L", (100, 20))))
+
+    def test_inline_layout_starts_at_source_size_and_shrinks_only_to_fit(self):
+        signals = app._Bus()
+        overlay = app.ScreenOverlay(signals, app.ResultPresenter(signals))
+        overlay.resize(600, 300)
+        patch = Image.new("RGB", (270, 32))
+        bounds = (30/600, 60/300, 280/600, 80/300)
+        patch_bounds = (28/600, 55/300, 282/600, 85/300)
+        patches = [(bounds, patch_bounds, patch, (255, 255, 255))]
+        face = typography.Face("Arial")
+        # The screenshot has 600 physical rows while Qt lays it out in 300 logical rows.
+        short = overlay._layout([("Щит", patches, face, 56/600)])
+        long = overlay._layout([("Очень длинная строка перевода", patches, face, 56/600)])
+        self.assertEqual(short[0][1].pixelSize(), 28)
+        self.assertLess(long[0][1].pixelSize(), 28)
+        self.assertEqual(short[0][0], long[0][0])
 
     def test_blocks(self):
         def word(x, y, w, text):
