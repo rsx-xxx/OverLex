@@ -10,7 +10,7 @@ macOS:   Swift / Vision.framework
 """
 import os, sys, re, time, threading, signal, io, math, platform, tempfile
 from pathlib import Path
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 import urllib.request, urllib.parse, json as _json
 
@@ -250,7 +250,7 @@ _log("[OverLex] OCR ready")
 # == Qt =======================================================================
 
 from PySide6.QtWidgets import (QApplication, QWidget,
-                             QSystemTrayIcon, QMenu)
+                             QSystemTrayIcon, QMenu, QStyle)
 from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QPointF, QRect, QRectF, QUrl
 from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
                              QFontMetrics, QFontMetricsF, QIcon, QImage, QPixmap,
@@ -706,12 +706,12 @@ def _paragraph_chain(blocks, x, y):
     return chain
 
 
-def _line_space(bounds, boxes, width, height):
+def _line_space(bounds, boxes, width, height, *, search_panel=False):
     """Leave half of the gap to neighboring OCR text for each side of the line."""
     l, t, r, b = bounds
     pad_x = max(5*(b-t), (r-l)*.85)
     pad_y = max(2, (b-t)*.27)
-    left, right = max(0, l-pad_x), min(width, r+pad_x)
+    left, right = (0, width) if search_panel else (max(0, l-pad_x), min(width, r+pad_x))
     top, bottom = max(0, t-pad_y), min(height, b+pad_y)
     for x1, y1, x2, y2 in boxes:
         if y1 < b and y2 > t:
@@ -732,6 +732,32 @@ def _line_space(bounds, boxes, width, height):
             elif x1 >= r:
                 right = min(right, (r+x1)/2)
     return left/width, top/height, right/width, bottom/height
+
+
+def _panel_line_space(img, bounds, space, background):
+    """Extend across clear panel pixels, leaving room before a border or artwork."""
+    l, t, r, b = bounds
+    x0, y0, x1, y1 = space
+    lo, hi = math.ceil(x0*img.width), math.floor(x1*img.width)
+    # Several samples down each column distinguish a thin vertical divider from a speck.
+    ys = [min(b-1, t+(2*i+1)*(b-t)//18) for i in range(9)]
+    rgb = img.load()
+    base = _sample_colors(background)[0]
+    gutter = max(4, round((b-t)*.17))
+
+    def clear_width(start, stop, step):
+        recent = deque([base]*4, maxlen=4)
+        for distance, x in enumerate(range(start, stop, step)):
+            column = [rgb[x, y] for y in ys]
+            color = tuple(sorted(channel)[4] for channel in zip(*column))
+            if (max(abs(a-b) for a, b in zip(color, recent[0])) >= 13
+                    or max(abs(a-b) for a, b in zip(color, base)) >= 27):
+                return max(0, distance-gutter)
+            recent.append(color)
+        return abs(stop-start)
+
+    return ((l-clear_width(l-1, lo-1, -1))/img.width, y0,
+            (r+clear_width(r, hi, 1))/img.width, y1)
 
 
 def _paragraph_space(lines, boxes, width, height):
@@ -936,7 +962,7 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False, preview=No
             translated = _tr_many([b[4] for b in blocks])
         if gen != _gen: return
         cards = []
-        for (block_l, _, block_r, _, source, _, lines), text in zip(blocks, translated):
+        for (_, _, _, _, source, _, lines), text in zip(blocks, translated):
             if gen != _gen: return
             if not text or text == source:
                 continue
@@ -948,12 +974,9 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False, preview=No
                 left, top, right, bottom = bounds
                 if left < right and top < bottom:
                     (pl, pt, pr, pb), patch, fg, ink = _line_patch(img, bounds)
-                    space = _line_space(bounds, all_boxes, img.width, img.height)
+                    space = _line_space(bounds, all_boxes, img.width, img.height, search_panel=focused)
                     if focused:
-                        # Borrow room on ragged lines within the highlighted frame only.
-                        sl, st, sr, sb = space
-                        space = (max(sl, math.floor(block_l)/img.width), st,
-                                 min(sr, math.ceil(block_r)/img.width), sb)
+                        space = _panel_line_space(img, bounds, space, patch)
                     patches.append(((left/img.width, top/img.height, right/img.width, bottom/img.height),
                                     (pl/img.width, pt/img.height, pr/img.width, pb/img.height), patch, fg, space))
                     samples.append((original, ink, bottom-top))
@@ -2129,10 +2152,12 @@ class Tray(QSystemTrayIcon):
         self._menu = QMenu()
 
         self._a_on = QAction("Active"); self._a_on.setCheckable(True)
+        self._set_action_icon(self._a_on, QStyle.SP_MediaPlay)
         self._a_on.setChecked(True); self._a_on.triggered.connect(self._toggle)
         self._menu.addAction(self._a_on); self._menu.addSeparator()
 
         self._a_auto = QAction("Launch at login"); self._a_auto.setCheckable(True)
+        self._set_action_icon(self._a_auto, QStyle.SP_ComputerIcon)
         self._a_auto.setChecked(_autostart_get())
         self._a_auto.triggered.connect(lambda c: _autostart_set(c))
         self._menu.addAction(self._a_auto); self._menu.addSeparator()
@@ -2142,6 +2167,7 @@ class Tray(QSystemTrayIcon):
         if getattr(sys, "frozen", False):
             self._setup_updates()
         self._a_quit = QAction("Quit")
+        self._set_action_icon(self._a_quit, QStyle.SP_DialogCloseButton)
         self._a_quit.triggered.connect(self._do_quit)
         self._menu.addAction(self._a_quit)
 
@@ -2150,18 +2176,27 @@ class Tray(QSystemTrayIcon):
     def notify(self, title, message, duration=10000):
         self.showMessage(title, message, self.icon(), duration)
 
+    def _set_action_icon(self, action, symbol):
+        action.setIcon(self._menu.style().standardIcon(symbol))
+        action.setIconVisibleInMenu(True)
+
     def _setup_controller(self):
         from PySide6.QtGui import QActionGroup
         self._pad_menu = self._menu.addMenu("Steam Controller button")
+        self._pad_menu.setIcon(_controller_button_icon(_settings["pad_button"]))
         self._pad_group = QActionGroup(self._pad_menu)
         for label, name in [(n, n) for n in controllers.BUTTONS] + [("Off (native shortcuts)", None)]:
             action = self._pad_menu.addAction(_controller_button_icon(name), label)
             action.setIconVisibleInMenu(True)
             action.setCheckable(True)
             action.setChecked(_settings["pad_button"] == name)
-            action.triggered.connect(lambda _=False, n=name: _set_pad_button(n))
+            action.triggered.connect(lambda _=False, n=name: self._change_pad_button(n))
             self._pad_group.addAction(action)
         self._menu.addSeparator()
+
+    def _change_pad_button(self, name):
+        _set_pad_button(name)
+        self._pad_menu.setIcon(_controller_button_icon(name))
 
     updated = Signal(str, object, str)
 
@@ -2172,6 +2207,7 @@ class Tray(QSystemTrayIcon):
         self._update_base_icon = self.icon()
         self._update_tip = self.toolTip()
         self._check = self._menu.addAction("Check for updates…")
+        self._set_action_icon(self._check, QStyle.SP_BrowserReload)
         self._check.triggered.connect(self._update_clicked)
         self.updated.connect(self._update_done)
         if updates.version(self._version):
@@ -2195,6 +2231,7 @@ class Tray(QSystemTrayIcon):
         self._update_offer = offer
         label = f"Update available ({offer[0]})" if offer else "Check for updates"
         self._check.setText(f"{label}…")
+        self._set_action_icon(self._check, QStyle.SP_ArrowDown if offer else QStyle.SP_BrowserReload)
         self.setToolTip(f"OverLex — {label}" if offer else self._update_tip)
         self.setIcon(_update_badge(self._update_base_icon) if offer else self._update_base_icon)
 
@@ -2255,6 +2292,7 @@ class Tray(QSystemTrayIcon):
             _cancel_selection()
         self._enabled = on
         self._a_on.setText("Active" if on else "Paused")
+        self._set_action_icon(self._a_on, QStyle.SP_MediaPlay if on else QStyle.SP_MediaPause)
 
     def _do_quit(self):
         _log("[tray] quit"); self.hide(); self._app.quit()

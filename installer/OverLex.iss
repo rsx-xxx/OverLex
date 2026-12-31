@@ -24,7 +24,7 @@ OutputDir=..\dist
 OutputBaseFilename=OverLex-Setup
 Compression=lzma2/max
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dynamic
 SetupIconFile=..\build\setup.ico
 ; Program Files is a per-machine location, so writing to it needs elevation - that
 ; UAC prompt is unavoidable on Windows. The installed app itself still runs unprivileged.

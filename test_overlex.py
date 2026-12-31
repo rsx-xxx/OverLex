@@ -531,6 +531,30 @@ class Tests(unittest.TestCase):
         separated = rows[:2] + [row(65, 155, 193, 178, 'creatures.”')]
         self.assertEqual([len(b[6]) for b in app._group_blocks(separated, selection=True)], [2, 1])
 
+    def test_focused_dialogue_borrows_clear_width_before_border(self):
+        img = Image.new("RGB", (680, 200), "#182c45")
+        # A narrow divider is a barrier even with identical background on either side.
+        draw = ImageDraw.Draw(img)
+        for x, color in enumerate(("#20344D", "#283C55", "#30445D", "#283C55", "#20344D"), 568):
+            draw.line((x, 24, x, 160), fill=color)
+        bounds = (38, 55, 245, 86)
+        room = app._line_space(bounds, [], *img.size, search_panel=True)
+        clear = app._panel_line_space(img, bounds, room, img.crop(bounds))
+        self.assertGreater(clear[2]*img.width, 530)
+        self.assertLess(clear[2]*img.width, 570)
+        neighbor = (360, 54, 420, 88)
+        bounded = app._line_space(bounds, [neighbor], *img.size, search_panel=True)
+        self.assertLess(app._panel_line_space(img, bounds, bounded, img.crop(bounds))[2]*img.width, 360)
+
+        overlay = app.ScreenOverlay(app.bus, app.ResultPresenter(app.bus))
+        overlay.resize(*img.size)
+        target = tuple(value/limit for value, limit in zip(bounds, (680, 200, 680, 200)))
+        line = (target, target, img.crop(bounds), (240, 222, 175), clear)
+        cards = overlay._layout([("Мы должны сохранять бдительность.", [line], typography.Face("Arial"),
+                                  26/200, None)])
+        self.assertEqual(cards[0][1].pixelSize(), 26)
+        self.assertEqual(cards[0][6].left(), 38)
+
     def test_ctrl_middle_hold_routes_to_shared_selection(self):
         data = Mock()
         data.pt.x, data.pt.y = 120, 80
@@ -795,6 +819,8 @@ class Tests(unittest.TestCase):
         self.addCleanup(tray.hide)
         with patch.object(updates, "version", return_value=(1, 0, 0)):
             tray._setup_updates()
+        for menu in (tray._menu, tray._pad_menu):
+            self.assertTrue(all(not action.icon().isNull() for action in menu.actions() if not action.isSeparator()))
         self.addCleanup(tray._daily.stop)
         self.assertTrue(tray._startup.isActive())
         tray._startup.stop()

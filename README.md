@@ -51,7 +51,7 @@ The trackpad needs to move the system cursor. If it controls the camera, set the
 
 ## 📦 Install and update
 
-- **Windows 10/11.** Run [OverLex-Setup.exe](https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex-Setup.exe). If SmartScreen opens after downloading from GitHub Releases, select **More info → Run anyway**.
+- **Windows 10/11.** Run [OverLex-Setup.exe](https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex-Setup.exe). The installer follows your Windows light or dark setting. If SmartScreen opens after downloading from GitHub Releases, select **More info → Run anyway**.
 - **macOS on Apple Silicon.** Open [OverLex.dmg](https://github.com/rsx-xxx/OverLex/releases/latest/download/OverLex.dmg) and drag OverLex into Applications. Grant OverLex permission in **System Settings → Privacy & Security → Accessibility**. If macOS blocks the first launch, use **Open Anyway** in **Privacy & Security**.
 - **Updates.** Stable builds on Windows and macOS offer newer releases at startup. The tray or menu bar icon keeps an update badge if you defer. Open **Update available…** to return to the offer. OverLex verifies the download's size and SHA-256 digest before opening it.
 
