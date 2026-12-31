@@ -252,7 +252,7 @@ from PySide6.QtWidgets import (QApplication, QWidget,
                              QSystemTrayIcon, QMenu)
 from PySide6.QtCore   import Qt, QTimer, Signal, QObject, QPoint, QPointF, QRect
 from PySide6.QtGui    import (QFont, QColor, QPainter, QPainterPath, QPen,
-                             QFontMetrics, QIcon, QImage, QPixmap,
+                             QFontMetrics, QFontMetricsF, QIcon, QImage, QPixmap,
                              QAction)
 
 class _Bus(QObject):
@@ -636,6 +636,49 @@ def _point_block(blocks, x, y):
     return []
 
 
+def _line_space(bounds, boxes, width, height):
+    """Leave half of the gap to neighboring OCR text for each side of the line."""
+    l, t, r, b = bounds
+    pad_x = max(5*(b-t), (r-l)*.85)
+    pad_y = max(2, (b-t)*.27)
+    left, right = max(0, l-pad_x), min(width, r+pad_x)
+    top, bottom = max(0, t-pad_y), min(height, b+pad_y)
+    for x1, y1, x2, y2 in boxes:
+        if y1 < b and y2 > t:
+            if x2 <= l:
+                left = max(left, (x2+l)/2)
+            elif x1 >= r:
+                right = min(right, (r+x1)/2)
+    for x1, y1, x2, y2 in boxes:
+        if x1 < right and x2 > left:
+            if y2 <= t:
+                top = max(top, (y2+t)/2)
+            elif y1 >= b:
+                bottom = min(bottom, (b+y1)/2)
+        # Diagonal neighbors can fall inside both expanded rectangles.
+        if y1 < bottom and y2 > top:
+            if x2 <= l:
+                left = max(left, (x2+l)/2)
+            elif x1 >= r:
+                right = min(right, (r+x1)/2)
+    return left/width, top/height, right/width, bottom/height
+
+
+def _paragraph_space(lines, boxes, width, height):
+    if len(lines) < 2:
+        return None
+    _, top, _, bottom, _ = lines[-1]
+    step = top-lines[-2][1]
+    l, r = max(0, min(line[0] for line in lines)), min(width, max(line[2] for line in lines))
+    # Use at most one extra row and keep it inside the paragraph's own column.
+    pad = min(max(0, step-(bottom-top))/2, (bottom-top)*.2)
+    top, bottom = top+step-pad, bottom+step+pad
+    if r <= l or bottom > height or any(x1 < r and x2 > l and y1 < bottom and y2 > top
+                                       for x1, y1, x2, y2 in boxes):
+        return None
+    return l/width, top/height, r/width, bottom/height
+
+
 def _line_patch(img, bounds):
     """Interpolate the background from the strips bordering a source line."""
     l, t, r, b = bounds
@@ -733,6 +776,11 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False):
         if scan is not img:
             sx, sy = img.width/scan.width, img.height/scan.height
             rows = [([(x*sx, y*sy) for x, y in box], text, score) for box, text, score in rows]
+        all_boxes = []
+        for box, text, _ in rows:
+            if text.strip():
+                x, y, w, h = _rect(box)
+                all_boxes.append((x, y, x+w, y+h))
         if selection is not None:
             l, t, r, b = selection
             selected = []
@@ -763,18 +811,22 @@ def _run_screen(monitor, gen, point=None, selection=None, word=False):
                 left, top, right, bottom = bounds
                 if left < right and top < bottom:
                     (pl, pt, pr, pb), patch, fg, ink = _line_patch(img, bounds)
+                    space = _line_space(bounds, all_boxes, img.width, img.height)
                     patches.append(((left/img.width, top/img.height, right/img.width, bottom/img.height),
-                                    (pl/img.width, pt/img.height, pr/img.width, pb/img.height), patch, fg))
-                    if ink is not None and 4 <= len(original) <= 120:
-                        samples.append((original, ink))
+                                    (pl/img.width, pt/img.height, pr/img.width, pb/img.height), patch, fg, space))
+                    samples.append((original, ink, bottom-top))
             if patches:
-                face, size_ratio = None, None
-                if samples:
-                    original, ink = max(samples, key=lambda sample: len(sample[0]))
-                    match = typography.match_font(original, ink)
-                    if match:
-                        face, size_ratio = match.face, match.pixels/img.height
-                cards.append((text, patches, face, size_ratio))
+                original, ink, line_height = max(samples, key=lambda sample: len(sample[0]))
+                match = typography.match_font(original, ink) if ink is not None else None
+                if match:
+                    face, pixels = match
+                else:
+                    face = typography.Face("Segoe UI" if _IS_WIN else "SF Pro Display")
+                    pixels = typography.estimate_size(original, line_height, face)
+                if source.isupper():
+                    text = text.upper()
+                overflow = _paragraph_space(lines, all_boxes, img.width, img.height)
+                cards.append((text, patches, face, pixels/img.height, overflow))
         if cards:
             bus.show_screen.emit(gen, cards)
         else:
@@ -1243,7 +1295,7 @@ class ScreenOverlay(QWidget):
         metrics = QFontMetrics(font)
         w, h = metrics.horizontalAdvance(text)+2*PAD_H, metrics.height()+2*PAD_V
         rect = QRect((self.width()-w)//2, self.height()-h-48, w, h)
-        self._display([(rect, font, text, _card_colors(None), None, None)], duration)
+        self._display([(rect, font, text, _card_colors(None), None, None, None)], duration)
 
     @staticmethod
     def _font(pixels):
@@ -1276,49 +1328,59 @@ class ScreenOverlay(QWidget):
         return QRect(x, y, max(1, round(r*self.width())-x), max(1, round(b*self.height())-y))
 
     @staticmethod
-    def _text_rect(rect, patch_rect):
-        # Translated glyphs may have taller ascenders or deeper descenders than the source.
-        pad = max(0, min(rect.top()-patch_rect.top(), patch_rect.bottom()-rect.bottom()))
-        return rect.adjusted(0, -pad, 0, pad)
+    def _text_rooms(rect, room, align):
+        natural = rect.adjusted(0, room.top()-rect.top(), 0, room.bottom()-rect.bottom())
+        before = rect.left()-room.left() if align else 0
+        after = room.right()-rect.right() if align < 2 else 0
+        if align == 1:
+            before = after = min(before, after)
+        return natural, natural.adjusted(-before, 0, after, 0)
 
     def _layout(self, items):
         cards = []
-        for text, patches, face, size_ratio in items:
-            rects = [self._line_rect(bounds) for bounds, _, _, _ in patches]
-            areas = [self._line_rect(area) for _, area, _, _ in patches]
-            text_rects = [self._text_rect(rect, area) for rect, area in zip(rects, areas)]
+        for text, patches, face, size_ratio, overflow in items:
+            rects = [self._line_rect(bounds) for bounds, _, _, _, _ in patches]
             anchors = ([rect.left() for rect in rects], [rect.center().x() for rect in rects],
                        [rect.right() for rect in rects])
             align = min(range(len(anchors)), key=lambda i: max(anchors[i])-min(anchors[i]))
-            words = text.split()
-            source_pixels = (round(size_ratio*self.height()) if size_ratio is not None else
-                             min(rect.height() for rect in rects))
-            for size in range(max(1, source_pixels), 0, -1):
-                font = face.font(size) if face else self._font(size)
-                metrics = QFontMetrics(font)
-                lines = []
-                index = 0
-                for row, rect in enumerate(text_rects):
-                    line = ""
-                    reserve = min(len(rects)-row-1, max(0, len(words)-index-1))
-                    while index < len(words)-reserve:
-                        candidate = f"{line} {words[index]}".strip()
-                        ink = metrics.tightBoundingRect(candidate)
-                        if max(metrics.horizontalAdvance(candidate), ink.width()) > rect.width() \
-                                or ink.height() > rect.height():
-                            break
-                        line = candidate
-                        index += 1
-                    lines.append(line)
-                if index == len(words):
-                    break
-            else:
+            natural, expanded = zip(*(self._text_rooms(rect, self._line_rect(patch[4]), align)
+                                      for rect, patch in zip(rects, patches)))
+            text = " ".join(text.split())
+            size = max(1, round(size_ratio*self.height()))
+            extra = self._line_rect(overflow) if overflow is not None else None
+            fit = self._fit_inline(text, face, size, natural, expanded, extra)
+            if fit is None:
                 continue
-            for rect, area, line, (_, _, patch, fg) in zip(rects, areas, lines, patches):
+            font, lines, rooms = fit
+            for rect, room, line, (_, area, patch, fg, _) in zip(rects, rooms, lines, patches):
                 image = QImage(patch.tobytes(), patch.width, patch.height,
                                patch.width*3, QImage.Format_RGB888).copy()
-                cards.append((rect, font, line, (QColor(*fg), align), image, area))
+                cards.append((rect, font, line, (QColor(*fg), align), image, self._line_rect(area), room))
+            if len(lines) > len(rects) and lines[-1]:
+                cards.append((extra, font, lines[-1], (QColor(*patches[-1][3]), align), None, None, extra))
         return cards
+
+    @staticmethod
+    def _fit_inline(text, face, size, natural, expanded, extra):
+        font = face.font(size)
+        for rooms in (natural, expanded):
+            lines = typography.wrap_lines(text, font, rooms)
+            if lines is not None:
+                return font, lines, rooms
+        for width in (94, 87):
+            font.setStretch(width)
+            lines = typography.wrap_lines(text, font, expanded)
+            if lines is not None:
+                return font, lines, expanded
+        rooms = expanded + (extra,) if extra is not None else expanded
+        for pixels in range(size, 0, -1):
+            font = face.font(pixels)
+            for width in (0, 87):
+                font.setStretch(width)
+                lines = typography.wrap_lines(text, font, rooms)
+                if lines is not None:
+                    return font, lines, rooms
+        return None
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -1337,12 +1399,12 @@ class ScreenOverlay(QWidget):
             p.setPen(QPen(ring, 2))
             p.drawEllipse(anchor, radius, radius)
         # Paint the expanded background patches first so their edges cannot cover new text.
-        for _, _, _, _, image, area in self._cards:
+        for _, _, _, _, image, area, _ in self._cards:
             if image is not None:
                 p.drawImage(area, image)
-        for rect, font, text, colors, image, area in self._cards:
+        for rect, font, text, colors, _, _, room in self._cards:
             p.setFont(font)
-            if image is None:
+            if room is None:
                 background, foreground, _ = colors
                 p.setPen(Qt.NoPen); p.setBrush(background)
                 p.drawRoundedRect(rect, 6, 6)
@@ -1350,13 +1412,14 @@ class ScreenOverlay(QWidget):
                 p.drawText(rect, Qt.AlignCenter, text)
             else:
                 p.save()
-                p.setClipRect(self._text_rect(rect, area))
+                p.setClipRect(room)
                 foreground, align = colors
                 p.setPen(foreground)
-                ink = QFontMetrics(font).tightBoundingRect(text)
-                offset = (rect.width()-ink.width())*align//2
-                p.drawText(QPoint(rect.left()+offset-ink.left(),
-                                  rect.top()+(rect.height()-ink.height())//2-ink.top()), text)
+                ink = QFontMetricsF(font).tightBoundingRect(text)
+                x = room.left()+(room.width()-ink.width())*align/2
+                y = rect.top()+(rect.height()-ink.height())/2
+                y = min(max(y, room.top()), room.top()+room.height()-ink.height())
+                p.drawText(QPointF(x-ink.left(), y-ink.top()), text)
                 p.restore()
 
 # == Region selector ==========================================================

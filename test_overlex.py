@@ -358,7 +358,7 @@ class Tests(unittest.TestCase):
                 translate.assert_called_once_with("Open the blue door")
                 self.assertEqual([card[0].getRect() for card in overlay._cards],
                                  [(20, 30, 110, 20), (20, 55, 90, 20)])
-                self.assertEqual(" ".join(card[2] for card in overlay._cards), "Откройте синюю дверь")
+                self.assertEqual(" ".join(card[2] for card in overlay._cards if card[2]), "Откройте синюю дверь")
                 self.assertEqual(overlay._cards[0][3][0].getRgb()[:3], fg)
                 self.assertEqual(overlay._cards[0][4].pixelColor(10, 8).getRgb()[:3], bg)
                 overlay.grab()
@@ -400,14 +400,49 @@ class Tests(unittest.TestCase):
         patch = Image.new("RGB", (270, 32))
         bounds = (30/600, 60/300, 280/600, 80/300)
         patch_bounds = (28/600, 55/300, 282/600, 85/300)
-        patches = [(bounds, patch_bounds, patch, (255, 255, 255))]
+        space = (30/600, 55/300, 280/600, 85/300)
+        patches = [(bounds, patch_bounds, patch, (255, 255, 255), space)]
         face = typography.Face("Arial")
         # The screenshot has 600 physical rows while Qt lays it out in 300 logical rows.
-        short = overlay._layout([("Щит", patches, face, 56/600)])
-        long = overlay._layout([("Очень длинная строка перевода", patches, face, 56/600)])
+        short = overlay._layout([("Щит", patches, face, 56/600, None)])
+        long = overlay._layout([("Очень длинная строка перевода, которой нужно больше места",
+                                 patches, face, 56/600, None)])
         self.assertEqual(short[0][1].pixelSize(), 28)
         self.assertLess(long[0][1].pixelSize(), 28)
         self.assertEqual(short[0][0], long[0][0])
+
+    def test_inline_layout_keeps_source_size_with_room_beside_label(self):
+        signals = app._Bus()
+        overlay = app.ScreenOverlay(signals, app.ResultPresenter(signals))
+        overlay.resize(600, 300)
+        source = (40, 56, 130, 80)
+        neighbor = (410, 56, 558, 80)
+        bg = Image.new("RGB", (90, 24))
+        bounds = (40/600, 56/300, 130/600, 80/300)
+        space = app._line_space(source, (source, neighbor), 600, 300)
+        patches = [(bounds, bounds, bg, (255, 255, 255), space)]
+        cards = overlay._layout([("СОХРАНИТЬ", patches, typography.Face("Arial"), 32/300, None)])
+        self.assertEqual(cards[0][1].pixelSize(), 32)
+        self.assertEqual(cards[0][6].left(), source[0])
+        self.assertLessEqual(cards[0][6].right(), (source[2]+neighbor[0])/2)
+
+    def test_paragraph_uses_an_extra_row_only_when_clear(self):
+        source = [(30, 20, 160, 43, "Open the"), (30, 53, 160, 76, "blue door")]
+        boxes = [line[:4] for line in source]
+        self.assertIsNotNone(app._paragraph_space(source, boxes, 500, 300))
+        self.assertIsNone(app._paragraph_space(source, boxes+[(35, 91, 130, 100)], 500, 300))
+
+        font = typography.Face("Arial").font(24)
+        metrics = app.QFontMetricsF(font)
+        word = "Сохранить"
+        width = round(max(metrics.horizontalAdvance(word), metrics.tightBoundingRect(word).width()))+3
+        rows = (app.QRect(30, 20, width, 30), app.QRect(30, 53, width, 30))
+        extra = app.QRect(30, 86, width, 30)
+        fit, wrapped, rooms = app.ScreenOverlay._fit_inline(" ".join([word]*3), typography.Face("Arial"),
+                                                           24, rows, rows, extra)
+        self.assertEqual(fit.pixelSize(), 24)
+        self.assertEqual(wrapped, [word]*3)
+        self.assertEqual(rooms[-1], extra)
 
     def test_blocks(self):
         def word(x, y, w, text):

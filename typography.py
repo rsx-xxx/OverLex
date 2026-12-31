@@ -5,7 +5,8 @@ from typing import NamedTuple
 
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics, QImage, QPainter
+from PySide6.QtGui import (QFont, QFontDatabase, QFontMetrics, QFontMetricsF, QImage,
+                           QPainter, QTextLayout, QTextOption)
 
 
 FAMILIES = (
@@ -32,6 +33,43 @@ class Face(NamedTuple):
 class FontMatch(NamedTuple):
     face: Face
     pixels: float
+
+
+def estimate_size(text, ink_height, face):
+    """Calibrate the visible glyph height even when the exact face is unknown."""
+    reference = QFontMetricsF(face.font(REFERENCE_PIXELS)).tightBoundingRect(text).height()
+    return REFERENCE_PIXELS*ink_height/reference if reference > 0 else ink_height
+
+
+def wrap_lines(text, font, rects):
+    """Shape and wrap into the available screen rows at one candidate font size."""
+    layout = QTextLayout(text, font)
+    options = QTextOption()
+    options.setWrapMode(QTextOption.WordWrap)
+    layout.setTextOption(options)
+    # Qt text offsets are UTF-16 code units rather than Python character offsets.
+    encoded = text.encode("utf-16-le")
+    metrics = QFontMetricsF(font)
+    lines = []
+    layout.beginLayout()
+    try:
+        for rect in rects:
+            line = layout.createLine()
+            if not line.isValid():
+                lines.append("")
+                continue
+            line.setLineWidth(rect.width())
+            start, end = line.textStart(), line.textStart()+line.textLength()
+            text_line = encoded[2*start:2*end].decode("utf-16-le").strip()
+            ink = metrics.tightBoundingRect(text_line)
+            if ink.width() > rect.width() or ink.height() > rect.height():
+                return None
+            lines.append(text_line)
+            if end*2 == len(encoded):
+                return lines + [""]*(len(rects)-len(lines))
+    finally:
+        layout.endLayout()
+    return None
 
 
 def _normalize(ink, size):

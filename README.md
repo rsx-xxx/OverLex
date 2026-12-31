@@ -15,7 +15,7 @@ Point at a word, drag around a paragraph, or translate text in place while you p
 
 ![Before and after showing an English game journal translated to Russian in the same layout, with a gold serif title and italic body](tools/assets/translation-preview.png)
 
-*Original demo text and an OverLex render. In-place mode estimates the source font, size, weight, and slant. It keeps that size when the translation fits and scales the text down when needed. Custom game fonts and textured backgrounds are approximated from screen pixels.*
+*Original demo text and an OverLex render. In-place mode estimates the source font, size, weight, and slant. Longer translations use nearby space and reflow before reducing font size. Custom game fonts and textured backgrounds are approximated from screen pixels.*
 
 ## 🖱️ Quick start
 
